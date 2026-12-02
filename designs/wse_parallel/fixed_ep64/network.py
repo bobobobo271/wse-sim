@@ -1,51 +1,92 @@
-"""Eight full-mesh servers and two finite, shared external fabric routers.
+"""Per-die 8x5 mesh and distributed SRAM endpoints with shared card I/O.
 
-Node IDs 0..10239 are real die routers, 10240..10247 server switches,
-10248..10249 fabric routers. Every direction has its own finite service budget.
+0..10239: die routers (r0..33 attach SRAM; r37 HBM, r38 die port,
+r39 external port). LEAF..LEAF+7: reserved; SPINE..SPINE+1:
+fabric routers; GATE..GATE+63: shared card interfaces, not cores/SRAM.
+All four dies can inject/eject at their own external port. Card NIC and mesh
+budgets are shared after this fan-in, never replicated per SRAM or per die.
+SERVER_PORT..SERVER_PORT+63: eight shared egress ports per server.
 """
 from functools import lru_cache
-from comparison.topology import path as local_path
+from .mesh import route_in_die
 LEAF=64*160
 SPINE=LEAF+8
+GATE=SPINE+2
+SERVER_PORT=GATE+64
+EXTERNAL_PORTS=8
+
+def hbm_router(card,die):
+    assert 0<=card<64 and 0<=die<4
+    return card*160+die*40+37
 
 @lru_cache(maxsize=65536)
 def path(source,target):
     assert 0<=source<LEAF and 0<=target<LEAF
     c,d=source//160,target//160
-    if c==d:return local_path(source,target)
-    edges=list(local_path(source,c*160+39))
-    if c//8==d//8:edges.append((c*160+39,d*160+39))
+    if c==d:
+        if source//40==target//40:return route_in_die(source,target)
+        at=source//40*40+38;end=target//40*40+38
+        edges=list(route_in_die(source,at))
+        while at!=end:
+            nxt=at+(40 if end>at else -40);edges.append((at,nxt));at=nxt
+        edges.extend(route_in_die(at,target));return tuple(edges)
+    source_port=source//40*40+39;target_port=target//40*40+39
+    edges=list(route_in_die(source,source_port));edges.append((source_port,GATE+c))
+    if c//8==d//8:edges.append((GATE+c,GATE+d))
     else:
-        a,b=LEAF+c//8,LEAF+d//8;r=SPINE+(c//8+d//8)%2
-        edges.extend([(c*160+39,a),(a,r),(r,b),(b,d*160+39)])
-    edges.extend(local_path(d*160+39,target))
+        # Eight physical card ports feed eight SHARED server egress ports.
+        # Each card can select all ports, but server capacity is not multiplied
+        # by its eight cards. Deterministic pairing, no topology/route search.
+        port=(c+d)%EXTERNAL_PORTS
+        a,b=SERVER_PORT+(c//8)*8+port,SERVER_PORT+(d//8)*8+port
+        r=SPINE+port//4
+        edges.extend([(GATE+c,a),(a,r),(r,b),(b,GATE+d)])
+    edges.append((GATE+d,target_port));edges.extend(route_in_die(target_port,target))
     return tuple(edges)
 
 def link(s,a,b):
-    h=s.hw;card=a//160;die=a%160//40
-    if a<LEAF and b<LEAF and a//160==b//160:
+    h=s.hw
+    if a<LEAF and b<LEAF:
+        card=a//160;die=a%160//40;assert card==b//160
         cross=a//40!=b//40
+        if cross:assert a%40==b%40==38 and abs(a-b)==40
+        else:assert abs(a-b)==8 or (abs(a-b)==1 and a//8==b//8)
         parent=f'System/Cards/Card {card}/'+('Interdie' if cross else f'Die {die}/NoC')
         key=f'{parent}/Link {a}>{b}'
         bw=h['interdie_wire_Bps'] if cross else h['noc_wire_Bps']
         flight=h['link_die_ticks'] if cross else h['link_local_ticks']
         credit=h['interdie_credit_flits'] if cross else h['noc_credit_flits']
-    elif a<LEAF and b<LEAF:
-        assert a//1280==b//1280
-        parent=f'System/Interconnect/Server {a//1280}/Mesh'
-        s.resource(parent.rsplit('/',1)[0],'System/Interconnect','server_fabric',server_id=a//1280)
-        s.resource(parent,parent.rsplit('/',1)[0],'mesh',server_id=a//1280)
-        key=f'{parent}/Card {a//160} to {b//160}'
+    elif min(a,b)<LEAF and GATE<=max(a,b)<SERVER_PORT:
+        router=min(a,b);card=router//160;die=router%160//40
+        assert max(a,b)==GATE+card and router%40==39
+        parent=f'System/Cards/Card {card}/Die {die}/External port'
+        s.resource(parent,f'System/Cards/Card {card}/Die {die}','io',card_id=card,die_id=die)
+        key=parent+('/TX' if a<LEAF else '/RX')
+        # One router-width interface per die. No extra unlimited crossbar.
+        bw=h['noc_wire_Bps'];flight=h['link_local_ticks'];credit=h['noc_credit_flits']
+    elif GATE<=a<SERVER_PORT and GATE<=b<SERVER_PORT:
+        c,d=a-GATE,b-GATE;assert 0<=c<64 and 0<=d<64 and c//8==d//8
+        parent=f'System/Interconnect/Server {c//8}/Mesh'
+        s.resource(parent.rsplit('/',1)[0],'System/Interconnect','server_fabric',server_id=c//8)
+        s.resource(parent,parent.rsplit('/',1)[0],'mesh',server_id=c//8)
+        key=f'{parent}/Card {c} to {d}'
         bw=h['su_wire_Bps_per_card']/7;flight=h['link_su_ticks'];credit=h['su_credit_flits']
-    else:
-        server=(b-LEAF if a<LEAF else a-LEAF if b<LEAF else min(a,b)-LEAF)
+    elif (GATE<=a<SERVER_PORT) or (GATE<=b<SERVER_PORT):
+        gate=a if GATE<=a<SERVER_PORT else b
+        endpoint=b if gate==a else a
+        card=gate-GATE;server,port=divmod(endpoint-SERVER_PORT,8)
+        assert SERVER_PORT<=endpoint<SERVER_PORT+64 and card//8==server
         parent=f'System/Interconnect/Server {server}'
         s.resource(parent,'System/Interconnect','server_fabric',server_id=server)
-        if min(a,b)<LEAF:
-            c=min(a,b)//160;key=f'{parent}/Card {c} NIC '+('TX' if a<LEAF else 'RX')
-            bw=h['server_nic_wire_Bps_per_card'];flight=h['link_su_ticks'];credit=h['su_credit_flits']
-        else:
-            r=max(a,b)-SPINE;key=f'{parent}/Router {r} '+('TX' if a<SPINE else 'RX')
-            bw=h['server_uplink_wire_Bps']/h['fabric_routers'];flight=h['router_link_ticks'];credit=h['router_credit_flits']
+        key=f'{parent}/Card {card} NIC Port {port} '+('TX' if gate==a else 'RX')
+        bw=h['server_nic_wire_Bps_per_card']/8;flight=h['link_su_ticks'];credit=h['su_credit_flits']
+    else:
+        endpoint=max(a,b);spine=min(a,b)
+        server,port=divmod(endpoint-SERVER_PORT,8);r=spine-SPINE
+        assert SERVER_PORT<=endpoint<SERVER_PORT+64 and r==port//4
+        parent=f'System/Interconnect/Server {server}'
+        s.resource(parent,'System/Interconnect','server_fabric',server_id=server)
+        key=f'{parent}/Router {r} Shared Port {port} '+('TX' if a==endpoint else 'RX')
+        bw=h['server_uplink_wire_Bps']/8;flight=h['router_link_ticks'];credit=h['router_credit_flits']
     s.resource(key,parent,'link',source_router=a,target_router=b,raw_Bps=bw,flight_ticks=flight)
     return key,min(bw,credit*64*66e9/(2*flight)),flight

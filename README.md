@@ -100,4 +100,6 @@ nextn=3 的 draft + target verification，并输出原生分层 Perfetto。
 
 固定 EP64、8台×8卡mesh及服务器路由器互联的六点入口见
 [`designs/wse_parallel/fixed_ep64/README.md`](designs/wse_parallel/fixed_ep64/README.md)。
-该入口使用用户指定10 TB/s跨Die链路，并引用Atlas650E每卡单向400 Gbit/s作为服务器间NIC速率；不执行部署搜索。
+该入口使用用户指定10 TB/s跨Die链路；server内任意两卡单向56 GB/s，
+每卡7个内部端口和8个外部端口，8张卡共同竞争448 GB/s/server/方向的外部出口。
+Die内采用8×5二维mesh，SRAM独立收发、经共享网络路由；不执行部署搜索。

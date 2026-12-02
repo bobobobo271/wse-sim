@@ -10,9 +10,10 @@ from comparison.workload import Workload as PreviousWorkload
 from comparison.scheduler import Scheduler,Done,split
 from comparison.topology import resources,router
 from .mapping import GROUPS,MAIN,AUX,align,columns,packed,physical,slot_table
+from .network import hbm_router
 
 class Workload(PreviousWorkload):
-    def __init__(self,h,m,batch,capture=False,scheduling_policy="gap_backfill"):
+    def __init__(self,h,m,batch,capture=False,scheduling_policy="gap_backfill",pipeline_policy="serial"):
         assert batch in [512,1024,2048,4096,8192,16384]
         self.h=h;self.m=m;self.batch=batch;self.b=batch//64;self.ep=64;self.optimized=True
         self.s=Scheduler(h,capture,scheduling_policy);resources(self.s)
@@ -37,6 +38,12 @@ class Workload(PreviousWorkload):
                 assert int(totals.sum())==64*q*top
                 self.routing.append(route);self.route_totals.append(totals)
         self.memory=self.capacity()
+        if pipeline_policy not in ('serial','expert_double_buffer','expert_streaming'):
+            raise ValueError(pipeline_policy)
+        self.pipeline_policy=pipeline_policy;self.expert_banks={}
+        from .pipeline import bank_layout
+        self.pipeline_layout=bank_layout(h['core_staging_bytes']) if pipeline_policy!='serial' else None
+        self.pipeline_stats={'tiles':0,'reuses':0,'max_inflight_tiles':0,'overlapping_tile_starts':0,'lease_samples':[],'early_input_tiles':0,'early_return_buckets':0,'contribution_rows':0}
         self.phase=None
 
     def specs(self):
@@ -142,8 +149,8 @@ class Workload(PreviousWorkload):
                 ends.append(s.event(name+'.writeback',key+'/MEM',[task],ticks=wt,nbytes=written,**cm))
         return s.join(name+'.all_shards',ends or deps)
 
-    def fetch_to(self,card,nbytes,deps,name,cores):
-        nbytes=int(nbytes);read=self.s.memory(card,nbytes,deps,name)
+    def fetch_to(self,card,nbytes,deps,name,cores,**meta):
+        nbytes=int(nbytes);read=self.s.memory(card,nbytes,deps,name,**meta)
         return self.s.tree([(card*160+c//34*40+37,router(card,c),split(nbytes,len(cores),i)) for i,c in enumerate(cores)],[read],name+'.noc_scatter')
 
     def fetch(self,card,nbytes,deps,name,**meta):return self.fetch_to(card,nbytes,deps,name,self.current_cores)
@@ -228,25 +235,27 @@ class Workload(PreviousWorkload):
                 score=self.stage(card,'index.score',[iq],2*rows*32*128*length,rows*length*68,unit='Cube',dtype='bf16',cores=MAIN,shape=[rows,32,128,length])
                 local=self.stage(card,'index.local_topk',[score],rows*length*12,rows*length*4,cores=MAIN)
                 size=rows*128*min(512,math.ceil(length/128))*8
-                gathered=s.tree([(router(card,c),card*160+37,split(size,128,i)) for i,c in enumerate(MAIN)],[local],'index.candidate_gather',collective=True)
+                gathered=s.tree([(router(card,c),hbm_router(card,c//34),split(size,128,i)) for i,c in enumerate(MAIN)],[local],'index.candidate_gather',collective=True)
                 spool=s.memory(card,size,[gathered],'index.merge_workspace_write')
                 merge=self.fetch_to(card,size,[spool],'index.merge_workspace_read',AUX)
                 chosen=self.stage(card,'index.candidate_merge_topk',[merge],rows*128*512*12,size,cores=AUX)
                 self.state[card,'index',first]=chosen
             selected=512 if ratio else 0
             selectdep=self.state.get((card,'index',first),kv)
-            # One owner HBM read; explicit multicast replication to eight groups.
+            # Each group reads through its local die HBM interface. All eight
+            # returned copies consume the SAME card-level HBM service budget.
             amount=rows*(selected*288+128*528)
-            read=s.memory(card,amount,[kv,selectdep],'attention.kv_working_set_read')
+            read_deps=[kv,selectdep]
             swa=s.memory(card,rows*528,[kv],'attention.swa_append',ring_size=128,query_tile=first//32)
             group_outputs=[]
             for g,cores in enumerate(GROUPS):
                 query=self.gemm(card,'attention.q_b',f'{layer}.q_b.{g}',rows,[qa])
                 query=self.stage(card,'attention.q_norm_rope',[query],rows*4096*14,rows*4096*4,cores=cores)
                 query=self.collective(card,query,rows*4096*2,'attention.group_query_gather',cores)
-                # Shared incoming memory stream is multicast once per tree edge.
-                # All eight copies are counted; no per-head long-KV duplication.
-                delivery=s.tree([(card*160+37,router(card,c),amount) for c in cores],[read],f'attention.kv_delivery.G{g}',broadcast=True)
+                # Local-port stream fans out over this die mesh; no other SRAM
+                # acts as an HBM relay. Long KV backing remains owner-local.
+                read=s.memory(card,amount,read_deps,'attention.kv_working_set_read',target_die=cores[0]//34,group_id=g)
+                delivery=s.tree([(hbm_router(card,cores[0]//34),router(card,c),amount) for c in cores],[read],f'attention.kv_delivery.G{g}',broadcast=True)
                 dq=self.stage(card,'attention.kv_unpack_scale',[delivery],rows*(selected+128)*512*4,amount,cores=cores,converted_dtype='bf16')
                 pos=128+selected+(3 if draft else 4)
                 qk=self.stage(card,'attention.qk',[query,dq,swa],2*32*8*512*(math.ceil(pos/64)*64),rows*8*pos*4,unit='Cube',dtype='bf16',cores=cores,shape=[rows,8,pos,512],head_range=[g*8,(g+1)*8])
@@ -269,18 +278,37 @@ class Workload(PreviousWorkload):
         for dest in range(64):
             rows=split(q*24,64,dest)
             if not rows:continue
-            request=s.transfer(router(card,AUX[0]),dest*160+37,rows*8,[hashed],'engram.lookup_request')
+            port=hbm_router(dest,card%4)
+            request=s.transfer(router(card,AUX[0]),port,rows*8,[hashed],'engram.lookup_request')
             read=s.memory(dest,rows*264,[request],'engram.table_rows')
-            responses.append(s.transfer(dest*160+37,router(card,AUX[0]),rows*264,[read],'engram.row_return'))
+            responses.append(s.transfer(port,router(card,AUX[0]),rows*264,[read],'engram.row_return'))
         x=self.gemm(card,'engram.key_value',f'{layer}.engram',q,responses)
         return self.stage(card,'engram.gate_norm_residual',[x],q*5120*24,q*5120*4,cores=MAIN)
 
-    def expert(self,card,slot,count,deps,layer,shared=False):
+    def expert(self,card,slot,count,deps,layer,shared=False,input_jobs=None,tile_outputs=None):
         s=self.s;cores=GROUPS[slot];completed=[];chain=s.join('expert.inputs_ready',deps)
+        initial=chain
+        pipelined=self.pipeline_policy!='serial'
+        banks=self.expert_banks.setdefault((card,slot),[None,None]) if pipelined else None
         for first in range(0,count,32):
             m=min(32,count-first);s.context['expert_tile']=first//32
+            # Two independent staging banks. Future tiles wait for that bank's
+            # previous output commit, not the immediately preceding tile.
+            if pipelined:
+                bank=(first//32)%2;previous=banks[bank]
+                tile_deps=[initial]+([previous] if previous is not None else [])
+                if input_jobs is not None:tile_deps+=input_jobs[first//32]['deps']
+                acquired=max(d.end for d in tile_deps)
+                active=sum(d is not None and d.end>acquired for d in banks)
+                assert active<=1
+                ps=self.pipeline_stats;ps['tiles']+=1;ps['reuses']+=previous is not None
+                ps['max_inflight_tiles']=max(ps['max_inflight_tiles'],active+1)
+                ps['overlapping_tile_starts']+=active>0
+                s.context.update(expert_buffer_bank=bank,expert_group=slot,
+                                 expert_buffer_relative_offset=bank*self.pipeline_layout['bank_stride_bytes'])
+            else:tile_deps=[chain]
             # Full queued activations remain in owner HBM; only M32 enters group.
-            inp=self.fetch_to(card,m*5120*2,[chain],'shared.input' if shared else 'expert.input',cores)
+            inp=self.fetch_to(card,m*5120*2,tile_deps,'shared.input' if shared else 'expert.input',cores,physical_slot=slot,input_row_offset=first,input_rows=m)
             inp=self.collective(card,inp,m*5120*2,'expert.input_broadcast',cores)
             def mat(which,k,n,deps):
                 key=f'{layer}.shared.{which}' if shared else f'{layer}.slot{slot}.{which}'
@@ -290,9 +318,19 @@ class Workload(PreviousWorkload):
             act=self.collective(card,act,m*2304*2,'expert.local_intermediate',cores)
             down=mat('down',2304,5120,[act])
             out=self.collective(card,down,m*5120*2,'expert.output_gather',cores,broadcast=False)
-            drain=s.transfer(router(card,cores[0]),card*160+37,m*5120*2,[out],'expert.output_to_hbm')
-            chain=s.memory(card,m*5120*2,[drain],'expert.output_spool_write');completed.append(chain)
+            drain=s.transfer(router(card,cores[0]),hbm_router(card,cores[0]//34),m*5120*2,[out],'expert.output_to_hbm')
+            chain=s.memory(card,m*5120*2,[drain],'expert.output_spool_write',physical_slot=slot,output_row_offset=first);completed.append(chain)
+            if tile_outputs is not None:tile_outputs.append(chain)
+            if pipelined:
+                assert previous is None or previous.end<=acquired
+                banks[bank]=chain
+                if len(ps['lease_samples'])<64:
+                    ps['lease_samples'].append({'card':card,'group':slot,'layer':layer,
+                        'iteration':self.iteration,'tile':first//32,'rows':m,'bank':bank,
+                        'acquire_tick':acquired,'previous_release_tick':previous.end if previous else None,
+                        'release_tick':chain.end,'release_event_id':chain.id})
         s.context.pop('expert_tile',None)
+        for field in ('expert_buffer_bank','expert_group','expert_buffer_relative_offset'):s.context.pop(field,None)
         return s.join('shared.complete' if shared else 'expert.complete',completed or deps)
 
     def moe(self,inputs,q,draft):
@@ -304,23 +342,48 @@ class Workload(PreviousWorkload):
             routes.append(self.stage(c,'moe.router_topk',[logits],q*(128 if draft else 384)*12,q*(128 if draft else 384)*4,cores=AUX))
             source=s.memory(c,q*5120*2,[norm],'shared.input_spool_write')
             shared.append(self.expert(c,7,q,[source],layer,True))
-        inbox=defaultdict(list)
+        inbox=defaultdict(list);buckets=defaultdict(list)
+        # Static owner-major row layout, identical for serial and streaming.
+        # It avoids introducing unmodeled compaction/gather traffic.
+        row_offsets={};row_counts=defaultdict(int)
+        for owner in sorted(route):
+            for key,count in sorted(route[owner].items()):
+                row_offsets[owner,*key]=row_counts[key];row_counts[key]+=count
         for owner,counts in route.items():
             for (dest,slot),count in sorted(counts.items()):
                 size=count*(5120*2+8)
                 assert size<=self.h['core_comm_bytes'],'one deterministic route bucket exceeds finite receive buffer'
-                arrival=s.transfer(router(owner,AUX[0]),dest*160+37,size,[routes[owner]],'moe.dispatch',physical_slot=slot,logical_expert=(dest+64*slot if slot<(2 if draft else 6) else (dest-32)%64))
-                inbox[dest,slot].append(s.memory(dest,count*5120*2,[arrival],'moe.dispatch_spool_write'))
-        experts={}
+                arrival=s.transfer(router(owner,AUX[0]),hbm_router(dest,slot//2),size,[routes[owner]],'moe.dispatch',physical_slot=slot,logical_expert=(dest+64*slot if slot<(2 if draft else 6) else (dest-32)%64))
+                stored=s.memory(dest,count*5120*2,[arrival],'moe.dispatch_spool_write',physical_slot=slot,owner_card=owner,input_row_offset=row_offsets[owner,dest,slot],input_rows=count)
+                inbox[dest,slot].append(stored);buckets[dest,slot].append((owner,count,stored))
+        experts={};streamed={}
         for c in range(64):
             for slot in range(3 if draft else 7):
-                experts[c,slot]=self.expert(c,slot,int(totals[c,slot]),[inputs[c],*inbox[c,slot]],layer)
+                if self.pipeline_policy=='expert_streaming':
+                    from .pipeline import pack_arrivals
+                    jobs,owners=pack_arrivals(buckets[c,slot]);outputs=[]
+                    assert all(v['row_offset']==row_offsets[o,c,slot] for o,v in owners.items())
+                    assert sum(j['rows'] for j in jobs)==int(totals[c,slot])
+                    experts[c,slot]=self.expert(c,slot,int(totals[c,slot]),[inputs[c]],layer,input_jobs=jobs,tile_outputs=outputs)
+                    streamed[c,slot]=(owners,outputs)
+                    all_ready=max((d.end for d in inbox[c,slot]),default=0)
+                    self.pipeline_stats['early_input_tiles']+=sum(max([inputs[c].end]+[d.end for d in j['deps']])<all_ready for j in jobs)
+                    self.pipeline_stats['contribution_rows']+=sum(j['rows'] for j in jobs)
+                else:
+                    experts[c,slot]=self.expert(c,slot,int(totals[c,slot]),[inputs[c],*inbox[c,slot]],layer)
         result=[]
         for owner,counts in route.items():
             responses=[]
             for (dest,slot),count in sorted(counts.items()):
-                read=s.memory(dest,count*5120*2,[experts[dest,slot]],'moe.return_spool_read')
-                responses.append(s.transfer(dest*160+37,router(owner,AUX[0]),count*5120*2,[read],'moe.combine_return',physical_slot=slot))
+                if self.pipeline_policy=='expert_streaming':
+                    owners,outputs=streamed[dest,slot];owner_rows=owners[owner]
+                    ready=[outputs[i] for i in owner_rows['tiles']]
+                    assert owner_rows['rows']==count
+                    self.pipeline_stats['early_return_buckets']+=max(d.end for d in ready)<experts[dest,slot].end
+                    read=s.memory(dest,count*5120*2,ready,'moe.return_spool_read',physical_slot=slot,
+                                  output_row_offset=owner_rows['row_offset'],output_rows=count)
+                else:read=s.memory(dest,count*5120*2,[experts[dest,slot]],'moe.return_spool_read')
+                responses.append(s.transfer(hbm_router(dest,slot//2),router(owner,AUX[0]),count*5120*2,[read],'moe.combine_return',physical_slot=slot))
             combine=self.stage(owner,'moe.weighted_combine',[shared[owner],*responses],q*top*5120*2,q*(top+1)*5120*2,cores=MAIN)
             result.append(self.stage(owner,'mHC.ffn_post',[combine],q*5120*40,q*5120*8,cores=MAIN))
         return result
@@ -357,4 +420,4 @@ class Workload(PreviousWorkload):
             assert max(s.free.values(),default=0)<=end.end, 'step finished with pending service'
             s.advance_frontier(end.end)
             ledgers.append({k:dict(v) for k,v in self.ledger.items()})
-        return {'scheduling_policy':s.scheduling_policy,'reservation_stats':s.reservations.summary() if s.reservations else {},'all_services_drained':max(s.free.values(),default=0)<=finished[-1],'model_ticks':finished[1]-finished[0],'iteration_end_ticks':finished,'batch_total':self.batch,'b_per_rank':self.b,'ep':64,'instances':1,'attention_dp_per_instance':64,'cp':1,'cross_card_tp':1,'pp':1,'enp':64,'tau':3.25,'optimized':True,'events':s.count,'memory':self.memory,'workload_ledger':dict(self.ledger),'measured_workload_ledger':{k:{f:v-ledgers[0].get(k,{}).get(f,0) for f,v in row.items()} for k,row in ledgers[1].items()},'estimate_mode':'fixed mapping analytical, synthetic balanced routing, BF16 Cube after explicit FP4 unpack','steady_state_policy':'one complete warm iteration then one measured iteration'}
+        return {'pipeline_policy':self.pipeline_policy,'pipeline_layout':self.pipeline_layout,'pipeline_stats':self.pipeline_stats,'scheduling_policy':s.scheduling_policy,'reservation_stats':s.reservations.summary() if s.reservations else {},'all_services_drained':max(s.free.values(),default=0)<=finished[-1],'model_ticks':finished[1]-finished[0],'iteration_end_ticks':finished,'batch_total':self.batch,'b_per_rank':self.b,'ep':64,'instances':1,'attention_dp_per_instance':64,'cp':1,'cross_card_tp':1,'pp':1,'enp':64,'tau':3.25,'optimized':True,'events':s.count,'memory':self.memory,'workload_ledger':dict(self.ledger),'measured_workload_ledger':{k:{f:v-ledgers[0].get(k,{}).get(f,0) for f,v in row.items()} for k,row in ledgers[1].items()},'estimate_mode':'fixed mapping analytical, synthetic balanced routing, BF16 Cube after explicit FP4 unpack','steady_state_policy':'one complete warm iteration then one measured iteration'}
