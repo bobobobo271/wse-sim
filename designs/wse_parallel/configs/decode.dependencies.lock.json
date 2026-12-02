@@ -1,0 +1,55 @@
+{
+  "schema_version": "wse-decode-dependencies-1",
+  "wse_parallel": {
+    "repository": "https://github.com/bobobobo271/pyCircuit",
+    "branch": "designs/WSE_parallel",
+    "base_revision": "17654cdfde8df48d1a37e005b16d18e7d672f881",
+    "local_branch": "codex/wse8-decode"
+  },
+  "gfsim": {
+    "repository": "https://github.com/hmljy2020/GFSIM",
+    "branch": "parallel-subtree",
+    "revision": "cc833bf4003aac17f0177067e70ecaffaf0d54c3",
+    "local_changes": false
+  },
+  "ssm": {
+    "repository": "https://github.com/LinxISA/SuperScalarModel",
+    "revision": "e3e9511f3f875a55af245ca791b9a2be5a93d0c6",
+    "patch": "../cosim/patches/ssm-external-store-and-darwin.patch",
+    "target": "gfsim_core"
+  },
+  "pypto": {
+    "repository": "https://github.com/PTO-ISA/pypto",
+    "revision": "fe82cf26536ba1b75ad7957ede33ec9d37fb7c2f",
+    "submodules": "recursive gitlinks at locked revision"
+  },
+  "architecture": {
+    "repository": "https://github.com/PTO-ISA/wse-model",
+    "revision": "1361e38550a7a208a1a5928a1af082c48c88bf6c",
+    "path": "docs/design/wse-system-architecture-whitepaper.md"
+  },
+  "model": {
+    "repository": "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017",
+    "revision": "08c8657f02291e11b6f6b63e0e16014f8e748518",
+    "download_scope": "source files, configs, weight index and all 48 safetensors headers; no tensor payload"
+  },
+  "ptoas": {
+    "used": false,
+    "reason": "restricted BlockISA lowering reads actual PyPTO IR directly"
+  },
+  "tested_build_tools": {
+    "clang": "22.1.8",
+    "cmake": "4.4.4",
+    "macos_sdk": "26.5",
+    "nanobind": "3.1.0",
+    "scikit_build_core": "1.1.2",
+    "ninja": "1.13.2",
+    "numpy": "2.5.5",
+    "jsonschema": "4.25.1",
+    "attrs": "26.1.0",
+    "referencing": "0.37.0",
+    "rpds_py": "2026.9.1",
+    "jsonschema_specifications": "2025.9.1"
+  },
+  "actual_file_hashes": "per-run toolchain.json, manifest.json, model/model_sources.json, bundle/run.json"
+}

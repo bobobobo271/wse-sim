@@ -1,0 +1,111 @@
+<!doctype html>
+<html lang="zh"><meta charset="utf-8"><title>WSE + SSM 实际事件</title>
+<style>
+body{font:15px system-ui;margin:24px;color:#223}button,input,select{font:inherit;margin:4px}
+canvas{border:1px solid #ccd;width:100%}pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#eef2f6;padding:12px}
+h1{font-size:24px}.toolbar{position:sticky;top:0;background:#fff;z-index:1;padding:8px;border-bottom:1px solid #ccd}
+#status{color:#456;margin:8px}button:disabled{opacity:.4}
+</style>
+<h1>PyPTO → BlockISA → SSM + WSE 实际执行事件</h1>
+<p>时间单位 ns。核与算子长条包含执行和等待。__DETAIL__ 灰底表示详细采集窗口之外；折叠视图合并覆盖范围，不显示灰底。本次范围：__SCOPE__。精度见 bundle，模型验收见 validation.json。</p>
+<div class="toolbar">
+<label>搜索 <input id="filter" placeholder="操作名、lane 或事务 ID"></label>
+<label>请求 <select id="request"><option value="">全部</option></select></label>
+<label>Step <select id="step"><option value="">全部</option></select></label>
+<label>Layer <select id="layer"><option value="">全部</option></select></label>
+<label>Card <select id="card"><option value="">全部</option></select></label>
+<label><input type="checkbox" id="collapse" checked>按卡/资源折叠</label><br>
+<button id="zin">放大</button><button id="zout">缩小</button><button id="reset">全览</button>
+<button id="previous">上一组泳道</button><button id="next">下一组泳道</button>
+<span id="status"></span>
+<input id="pan" type="range" min="0" max="1000" value="0" style="width:95%">
+</div>
+<canvas id="view"></canvas><div id="dependencies"></div>
+<pre id="detail">点击事件查看原始记录。选择算子后可跳转至生产者；箭头表示已记录的操作依赖，全部事务 flow 另见 Perfetto。</pre>
+<script>
+const D=__DATA__;
+const $=id=>document.getElementById(id),c=$('view'),ctx=c.getContext('2d');
+const colors={core:'#6a7897',network:'#17887e',memory:'#c45735',queue:'#d9aa35',native:'#6270c0',operation:'#9562a5'};
+const byId=new Map(),byIndex=new Map(),pageSize=48;
+let zoom=1,offset=0,page=0,hit=[],selected=null,visibleLanes=[],filtered=[];
+for(const s of D.slices)if(s.raw?.operation){byId.set(s.id,s);byIndex.set(s.raw.operation.op_index,s)}
+function metadata(s){
+ const raw=s.raw||{},index=raw.op_index??raw.begin?.op_index??raw.release?.op_index??raw.request?.op_index;
+ const op=raw.operation||byIndex.get(index)?.raw.operation;
+ const name=op?.output||s.name||'',lane=s.lane;
+ const value=(pattern,text)=>pattern.exec(text)?.[1];
+ return {request:value(/request(\d+)_/,name)??value(/Request (\d+)/,lane)??(op?'0':undefined),
+ step:value(/step(\d+)_/,name)??value(/Step (\d+)/,lane),
+ layer:value(/layer(\d+)_/,name)??value(/Layer (\d+)/,lane),
+ card:op?.owner_card?.toString()??value(/[Cc]ard (\d+)/,lane)??value(/[Cc]ard (\d+)/,D.groups[lane]||''),op};
+}
+const all=[...D.slices,...D.points];
+for(const s of all)s.meta=metadata(s);
+for(const field of ['request','step','layer','card']){
+ const values=[...new Set(all.map(s=>s.meta[field]).filter(x=>x!==undefined))].sort((a,b)=>a-b);
+ for(const value of values){const option=document.createElement('option');option.value=value;option.textContent=value;$(field).append(option)}
+}
+function laneOf(s){return $('collapse').checked?(D.groups[s.lane]||s.lane):s.lane}
+function accept(s){
+ if(![s.lane,s.id,s.name,s.meta.op?.output].join(' ').toLowerCase().includes($('filter').value.toLowerCase()))return false;
+ return ['request','step','layer','card'].every(field=>!$(field).value||s.meta[field]===$(field).value);
+}
+function draw(){
+ filtered=all.filter(accept);
+ const lanes=[...new Set(filtered.map(laneOf))].sort(),pages=Math.max(1,Math.ceil(lanes.length/pageSize));
+ page=Math.min(page,pages-1);visibleLanes=lanes.slice(page*pageSize,(page+1)*pageSize);
+ const indices=new Map(visibleLanes.map((lane,i)=>[lane,i]));
+ const w=Math.max(850,c.clientWidth),h=70+visibleLanes.length*36,dpr=window.devicePixelRatio||1;
+ c.width=w*dpr;c.height=h*dpr;c.style.height=h+'px';ctx.setTransform(dpr,0,0,dpr,0,0);ctx.clearRect(0,0,w,h);ctx.font='12px system-ui';
+ const left=Math.min(390,w*.45),width=w-left-15,range=D.total/zoom;
+ offset=Number($('pan').value)/1000*(D.total-range);hit=[];
+ const x=t=>left+(t-offset)/range*width,y=lane=>24+indices.get(lane)*36;
+ for(const lane of visibleLanes){
+  const row=y(lane);ctx.fillStyle='#223';ctx.fillText(lane.slice(0,58),5,row+17);ctx.strokeStyle='#ddd';ctx.beginPath();ctx.moveTo(left,row+27);ctx.lineTo(w,row+27);ctx.stroke();
+  const capture=D.lane_capture_windows[lane];
+  if(capture&&!$('collapse').checked){ctx.fillStyle='#e3e6eb';for(let[a,b]of [[0,capture[0]],[capture[1],D.total]]){a=Math.max(a,offset);b=Math.min(b,offset+range);if(a<b)ctx.fillRect(x(a),row,x(b)-x(a),25)}}
+ }
+ for(const s of filtered){
+  const lane=laneOf(s);if(!indices.has(lane))continue;
+  const begin=s.start??s.tick,end=s.end??s.tick;if(end<offset||begin>offset+range)continue;
+  const xx=x(Math.max(begin,offset)),ww=Math.max(s.tick===undefined?1:4,x(Math.min(end,offset+range))-xx),yy=y(lane);
+  ctx.fillStyle=colors[s.kind]||'#37465e';
+  if(s.tick===undefined)ctx.fillRect(xx,yy,ww,24);else{ctx.beginPath();ctx.arc(xx,yy+12,2,0,2*Math.PI);ctx.fill()}
+  if(s===selected){ctx.strokeStyle='#111';ctx.lineWidth=2;ctx.strokeRect(xx,yy,ww,24);ctx.lineWidth=1}
+  hit.push({x:xx,y:yy,w:ww,s});
+ }
+ if(selected?.raw?.operation&&indices.has(laneOf(selected))){
+  const deps=[...selected.raw.operation.dependencies,...(selected.raw.operation.control_dependencies||[])];
+  for(const id of new Set(deps)){
+   const producer=byId.get(id);if(!producer||!indices.has(laneOf(producer)))continue;
+   if(producer.end<offset||selected.start>offset+range)continue;
+   const x0=x(Math.max(producer.end,offset)),x1=x(Math.min(selected.start,offset+range)),y0=y(laneOf(producer))+12,y1=y(laneOf(selected))+12;
+   ctx.strokeStyle='#151c32';ctx.beginPath();ctx.moveTo(x0,y0);ctx.lineTo(x1,y1);ctx.stroke();ctx.beginPath();ctx.moveTo(x1-5,y1-4);ctx.lineTo(x1,y1);ctx.lineTo(x1-5,y1+4);ctx.stroke();
+  }
+ }
+ ctx.fillStyle='#223';for(let i=0;i<=5;i++)ctx.fillText(((offset+range*i/5)/66).toFixed(2)+' ns',left+(width-55)*i/5,h-12);
+ $('status').textContent=`${filtered.length.toLocaleString()} 个事件 · ${lanes.length} 条泳道 · ${page+1}/${pages} 页`;
+ $('previous').disabled=page===0;$('next').disabled=page+1===pages;
+}
+function selectEvent(s){
+ selected=s;const{meta,...original}=s;$('detail').textContent=JSON.stringify(original,null,2);$('dependencies').replaceChildren();
+ const op=s.raw?.operation;
+ if(op)for(const id of new Set([...op.dependencies,...(op.control_dependencies||[])])){
+  const producer=byId.get(id),button=document.createElement('button');button.textContent='生产者 '+(producer?.name||id);button.disabled=!producer;
+  button.onclick=()=>{
+   $('filter').value='';for(const field of ['request','step','layer','card'])$(field).value='';
+   $('collapse').checked=false;
+   const lanes=[...new Set(all.map(laneOf))].sort();page=Math.floor(lanes.indexOf(laneOf(producer))/pageSize);
+   const range=D.total/zoom;$('pan').value=D.total>range?Math.max(0,Math.min(1000,(producer.start-range*.1)/(D.total-range)*1000)):0;
+   selectEvent(producer);
+  };$('dependencies').append(button);
+ }
+ draw();
+}
+$('zin').onclick=()=>{zoom=Math.min(65536,zoom*2);draw()};$('zout').onclick=()=>{zoom=Math.max(1,zoom/2);draw()};
+$('reset').onclick=()=>{zoom=1;page=0;$('pan').value=0;draw()};
+$('previous').onclick=()=>{page=Math.max(0,page-1);draw()};$('next').onclick=()=>{page++;draw()};
+for(const id of ['filter','request','step','layer','card','collapse'])$(id).oninput=()=>{page=0;draw()};$('pan').oninput=draw;
+c.onclick=e=>{const r=c.getBoundingClientRect(),x=e.clientX-r.left,y=e.clientY-r.top;const found=hit.findLast(v=>x>=v.x&&x<=v.x+v.w&&y>=v.y&&y<=v.y+24);if(found)selectEvent(found.s)};
+window.onresize=draw;draw();
+</script></html>

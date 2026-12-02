@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>WSE decode · 分层执行泳道</title>
+<style>
+body{font:14px/1.6 system-ui,sans-serif;color:#203043;margin:24px;background:#f7f9fc}h1{font-size:24px;margin:0 0 8px}
+header{position:sticky;top:0;background:#f7f9fced;padding:10px 0;z-index:2}input,button,select{font:inherit;margin:4px;padding:4px 7px;border:1px solid #b9c7d7;border-radius:4px}button,select{cursor:pointer}input.small{width:45px}
+canvas{width:100%;border:1px solid #cad3dd;background:white}pre{white-space:pre-wrap;overflow-wrap:anywhere;background:white;padding:14px;border:1px solid #dce4ed}p{max-width:1300px}.note{color:#596b80;font-size:13px}#status{margin-left:10px}#pan{width:180px}
+</style>
+<h1>WSE decode · 分层执行泳道</h1><p id="coverage" class="note"></p>
+<p class="note">点击左侧三角展开：卡 → die → 物理核 → 计算或搬运单元 → 等待原因。虚线框是子层事件的起止范围，包含重叠和空隙；实色区间来自原始事件。CUBE/VEC/SPE 表示成本模型中的资源服务，CORE 表示融合程序的整体核服务。未采集的窗口不表示空闲。点标记分别保留数据可用、源端退休和路由排空时刻。</p>
+<header><div><label>资源 / 操作 <input id="filter"></label><label>Step <input class="small" id="step"></label><label>Layer <input class="small" id="layer"></label><label>Card <input class="small" id="card"></label><label>Core <input class="small" id="core"></label><label>Request <input class="small" id="req"></label></div>
+<div><label>展开到 <select id="level"><option value="1">卡 / 请求</option><option value="2" selected>die</option><option value="3">物理核</option><option value="4">组件</option><option value="6">等待原因</option></select></label><button id="focus">聚焦筛选范围</button><button id="reset">全时段</button><button id="less">− 缩小</button><button id="more">＋ 放大</button><button id="prev">上一页</button><button id="next">下一页</button><input id="pan" type="range" min="0" max="1000" value="0" aria-label="平移时间窗口"><span id="status"></span></div></header>
+<canvas id="chart"></canvas><pre id="inspect">点击区间查看原始操作 ID、物理核、依赖和统一时间；选中区间后，当前页内可见的直接依赖会用箭头连接。</pre>
+<script>
+'use strict';
+const d=__DATA__, el=id=>document.getElementById(id), canvas=el('chart'), ctx=canvas.getContext('2d');
+const collator=new Intl.Collator('en',{numeric:true}), closed=new Set(), opened=new Set();
+let zoom=1,page=0,hits=[],labels=[],selected=null,filtered=[],roots=new Map(),baseStart=0,baseEnd=d.total;
+el('coverage').textContent=d.coverage+' · 坐标单位 μs；原始时间为 tick，1 tick = 1/66 ns。';
+function matches(id,value){return !el(id).value||String(value)===el(id).value.trim();}
+function rebuild(){
+ const query=el('filter').value.toLowerCase();
+ filtered=d.rows.filter(r=>(r[2]+' '+r[3]).toLowerCase().includes(query)&&matches('step',r[7])&&matches('layer',r[8])&&matches('card',r[9])&&matches('req',r[6])&&matches('core',r[11]??-1));
+ roots=new Map();
+ for(const row of filtered){let children=roots,path='';const parts=row[2].split(' / ');
+  for(let depth=0;depth<parts.length;depth++){path+=(path?' / ':'')+parts[depth];let item=children.get(parts[depth]);
+   if(!item){item={name:parts[depth],path,depth,children:new Map(),rows:[],begin:Infinity,end:0,count:0};children.set(parts[depth],item);}
+   item.begin=Math.min(item.begin,row[0]);item.end=Math.max(item.end,row[1]);item.count++;if(depth===parts.length-1)item.rows.push(row);children=item.children;
+  }
+ }page=0;draw();
+}
+function visibleRows(){const out=[],level=Number(el('level').value);
+ function visit(items){for(const item of [...items.values()].sort((a,b)=>collator.compare(a.name,b.name))){out.push(item);if(item.children.size&&!closed.has(item.path)&&(item.depth+1<level||opened.has(item.path)))visit(item.children);}}
+ visit(roots);return out;
+}
+function draw(){
+ const all=visibleRows(),pages=Math.max(1,Math.ceil(all.length/40));page=Math.max(0,Math.min(page,pages-1));const visible=all.slice(page*40,page*40+40);
+ const width=canvas.clientWidth,height=62+visible.length*28,ratio=devicePixelRatio||1;canvas.width=width*ratio;canvas.height=height*ratio;canvas.style.height=height+'px';ctx.setTransform(ratio,0,0,ratio,0,0);
+ const left=Math.min(420,width*.43),range=Math.max(1,(baseEnd-baseStart)/zoom),start=baseStart+Number(el('pan').value)/1000*Math.max(0,baseEnd-baseStart-range),end=start+range,x=t=>left+(t-start)/range*(width-left-12);
+ ctx.font='12px system-ui';hits=[];labels=[];
+ for(let j=0;j<=4;j++){const px=left+j*(width-left-12)/4;ctx.strokeStyle='#e6ebf2';ctx.beginPath();ctx.moveTo(px,28);ctx.lineTo(px,height-18);ctx.stroke();ctx.fillStyle='#53677e';ctx.fillText(((start+j*range/4)/66000).toFixed(2),Math.min(px,width-80),18);}
+ visible.forEach((item,i)=>{const y=32+i*28,hasChildren=item.children.size>0,isOpen=hasChildren&&!closed.has(item.path)&&(item.depth+1<Number(el('level').value)||opened.has(item.path));
+  ctx.fillStyle=i%2?'#f8fafd':'#fff';ctx.fillRect(0,y-3,left-1,27);ctx.fillStyle='#273549';const indent=8+item.depth*13;
+  ctx.fillText((hasChildren?(isOpen?'▾ ':'▸ '):'  ')+item.name,indent,y+14,left-indent-6);labels.push({item,y,hasChildren});
+  if(hasChildren){const a=Math.max(left,x(item.begin)),b=Math.min(width-8,x(item.end));if(b>=a){ctx.strokeStyle='#9baabe';ctx.setLineDash([4,3]);ctx.strokeRect(a,y+1,Math.max(2,b-a),17);ctx.setLineDash([]);}return;}
+  for(const row of item.rows){if(row[1]<start||row[0]>end)continue;const a=Math.max(left,x(row[0])),b=Math.min(width-8,Math.max(a+2,x(row[1])));
+   ctx.fillStyle=d.colors[row[4]]||'#547782';if(row[0]===row[1]){ctx.beginPath();ctx.moveTo(a,y);ctx.lineTo(a+4,y+8);ctx.lineTo(a,y+16);ctx.lineTo(a-4,y+8);ctx.closePath();ctx.fill();}else ctx.fillRect(a,y+1,Math.max(1,b-a),16);
+   if(selected&&row[5]===selected[5]){ctx.strokeStyle='#182438';ctx.lineWidth=2;ctx.strokeRect(a,y,Math.max(2,b-a),18);ctx.lineWidth=1;}hits.push({a,b,y,row});
+  }
+ });
+ if(selected){const target=hits.find(h=>h.row===selected)||hits.find(h=>h.row[5]===selected[5]);if(target){for(const pred of selected[10]||[]){const source=hits.find(h=>h.row[5]===pred);if(!source)continue;const sx=source.b,sy=source.y+9,tx=target.a,ty=target.y+9;ctx.strokeStyle='#c54e3b';ctx.beginPath();ctx.moveTo(sx,sy);ctx.lineTo((sx+tx)/2,sy);ctx.lineTo((sx+tx)/2,ty);ctx.lineTo(tx,ty);ctx.stroke();ctx.beginPath();ctx.moveTo(tx-5,ty-3);ctx.lineTo(tx,ty);ctx.lineTo(tx-5,ty+3);ctx.stroke();}}}
+ el('status').textContent=filtered.length+' 个采集区间 · '+all.length+' 个可见层级 · '+(page+1)+'/'+pages+' 页';
+}
+function setZoom(factor){zoom=Math.max(1,Math.min(1048576,zoom*factor));draw();}
+for(const key of ['filter','step','layer','card','core','req'])el(key).oninput=rebuild;
+el('level').onchange=()=>{closed.clear();opened.clear();page=0;draw();};el('pan').oninput=draw;
+el('more').onclick=()=>setZoom(2);el('less').onclick=()=>setZoom(.5);el('prev').onclick=()=>{page--;draw();};el('next').onclick=()=>{page++;draw();};
+el('focus').onclick=()=>{if(!filtered.length)return;baseStart=Infinity;baseEnd=0;for(const row of filtered){baseStart=Math.min(baseStart,row[0]);baseEnd=Math.max(baseEnd,row[1]);}zoom=1;el('pan').value=0;draw();};
+el('reset').onclick=()=>{baseStart=0;baseEnd=d.total;zoom=1;el('pan').value=0;draw();};
+canvas.onclick=event=>{const left=Math.min(420,canvas.clientWidth*.43),label=labels.find(h=>event.offsetY>=h.y-3&&event.offsetY<h.y+24);
+ if(event.offsetX<left&&label){const item=label.item;if(label.hasChildren){const expanded=!closed.has(item.path)&&(item.depth+1<Number(el('level').value)||opened.has(item.path));if(expanded){closed.add(item.path);opened.delete(item.path);}else{closed.delete(item.path);opened.add(item.path);}draw();}
+  el('inspect').textContent=JSON.stringify({层级:item.path,采集区间数:item.count,开始_tick:item.begin,结束_tick:item.end,含义:'子事件覆盖范围，含重叠、等待和空隙；不是利用率'},null,2);return;}
+ const hit=hits.findLast(h=>event.offsetX>=h.a-3&&event.offsetX<=h.b+3&&event.offsetY>=h.y&&event.offsetY<=h.y+18);if(!hit)return;selected=hit.row;const r=selected;
+ el('inspect').textContent=JSON.stringify({op_id:r[5],name:r[3],resource:r[2],physical_core:r[11],original_core_group:r[12],start_tick:r[0],end_tick:r[1],duration_us:(r[1]-r[0])/66000,request:r[6],step:r[7],layer:r[8],card:r[9],predecessors:r[10],dependency_scope:'逻辑操作依赖；物理核分组共享同一原始操作 ID'},null,2);draw();
+};onresize=draw;rebuild();
+</script></html>

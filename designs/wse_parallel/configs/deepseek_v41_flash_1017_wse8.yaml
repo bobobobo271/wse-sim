@@ -1,0 +1,166 @@
+{
+  "schema_version": "wse-decode-config-1",
+  "model_revision": "08c8657f02291e11b6f6b63e0e16014f8e748518",
+  "cards": {
+    "value": 8,
+    "source": "user_supplied"
+  },
+  "dies_per_card": {
+    "value": 4,
+    "source": "user_supplied"
+  },
+  "cores_per_die": {
+    "value": 34,
+    "source": "user_supplied"
+  },
+  "batchers_per_die": {
+    "value": 2,
+    "source": "user_supplied"
+  },
+  "core_hz": {
+    "value": 1650000000,
+    "source": "user_supplied"
+  },
+  "noc_hz": {
+    "value": 2000000000,
+    "source": "user_supplied"
+  },
+  "tick_ns": "1/66",
+  "core_period_ticks": 40,
+  "noc_period_ticks": 33,
+  "hbm_bytes_per_card": {
+    "value": 128000000000,
+    "source": "user_supplied"
+  },
+  "hbm_Bps_per_card": {
+    "value": 10000000000000,
+    "source": "user_supplied",
+    "sharing": "all eight assumed HBM ports on a card"
+  },
+  "sram_bytes_per_core": {
+    "value": 100000000,
+    "source": "user_supplied"
+  },
+  "sram_Bps_per_core": {
+    "value": 1000000000000,
+    "source": "documented",
+    "sharing": "one port per active logical core, shared by all its PEs and reads/writes"
+  },
+  "fp4_sram_service": true,
+  "engram_gather_ejection": true,
+  "noc_wire_Bps_per_direction": {
+    "value": 128000000000,
+    "source": "documented"
+  },
+  "su_tx_wire_Bps_per_card": {
+    "value": 1792000000000,
+    "source": "documented",
+    "sharing": "two TX ports at 896 GB/s each; endpoint unused capacity is not redistributed",
+    "direction": "whitepaper section 4.4 defines one-way raw rate; assigning an equal split to two adjacent links is the scenario assumption"
+  },
+  "flit": {
+    "payload_bytes": 52,
+    "wire_bytes": 64,
+    "source": "documented",
+    "authority": "WSE_parallel baseline"
+  },
+  "topology": {
+    "routers_per_die": 40,
+    "candidate_routers_per_die": [
+      40,
+      48
+    ],
+    "mesh": [
+      5,
+      8
+    ],
+    "core_routers": [
+      0,
+      33
+    ],
+    "batcher_routers": [
+      34,
+      35
+    ],
+    "hbm_routers": [
+      36,
+      37
+    ],
+    "interdie_router": 38,
+    "su_router": 39,
+    "source": "assumed",
+    "die_wiring": "bidirectional line4; router38 ports4/5 share one flit per NoC edge per direction",
+    "card_wiring": "bidirectional line8; die0 router39 ports6/7 each serve seven flits per NoC edge",
+    "noc_hop_cycles": 1,
+    "interdie_hop_cycles": 8,
+    "su_propagation_ticks": 6600,
+    "hbm_first_response_ticks": 13200,
+    "router_input_depth_flits": 16,
+    "credits_per_directed_link": 16,
+    "endpoint_transactions": 16,
+    "calendar_slots": 16,
+    "collective_slots": 12,
+    "pgas_slots": 4,
+    "routing": "column6 comb spanning tree within each 5x8 die",
+    "credit_return_delay_noc_cycles": 0,
+    "credit_return_status": "assumed immediate return at consumer release; reverse propagation not yet modeled"
+  },
+  "parallelism": {
+    "EP": 8,
+    "PP": 1,
+    "DP": 1,
+    "attention": "request_id modulo 8 owner",
+    "expert_owner": "expert_id modulo 8",
+    "intra_card_tp": "output-row shards across the same 136 logical cores"
+  },
+  "decode": {
+    "dspark_enabled": false,
+    "mtp_enabled": false,
+    "reserve_disabled_weights": false,
+    "vision_enabled": false,
+    "context_len_definition": "valid historical positions [0,S); input token at position S; append KV before logits for next position S+1"
+  },
+  "memory_plan": {
+    "status": "static proposal; no device execution or tile validation",
+    "alignment_bytes": 64,
+    "wo_a_backing": "BF16",
+    "lm_head_backing": "BF16; the native profile widens each K128/N32 tile to FP32",
+    "per_core_code_bytes": 1000000,
+    "per_core_stack_bytes": 262144,
+    "per_core_staging_bytes": 8000000,
+    "per_core_workspace_bytes": 4000000,
+    "per_core_communication_bytes": 1000000,
+    "packed_kv_bytes_per_position": 356
+  },
+  "probe": {
+    "scope": "scalar_fp32_gemm_only",
+    "max_cores": 2,
+    "routers": 3,
+    "queue_transactions": 8,
+    "sram_latency_ticks": 660,
+    "sram_Bps": 1000000000000,
+    "service": "single nonpipelined shared port, service rounded up to NoC edge",
+    "instruction_mode": "FP32 scalar; one PE/CUBE/VEC per instance for bring-up, not calibrated WSE core"
+  },
+  "diagnostic": {
+    "active_cores_per_card": 1,
+    "intra_card_tp": 1,
+    "core_configuration_status": "one PE/CUBE/VEC per real SSM instance; full WSE core equivalence not yet established",
+    "scopes": [
+      "layer0-ep8-fp32",
+      "layer2-ep8-mixed"
+    ],
+    "full_decode_passed": false
+  },
+  "model_numeric_constants": {
+    "norm_eps": 1e-20,
+    "hc_eps": 1e-06,
+    "compress_rope_theta": 160000,
+    "original_seq_len": 65536,
+    "rope_factor": 16,
+    "beta_fast": 32,
+    "beta_slow": 1,
+    "source": "documented",
+    "authority": "locked inference/config.json"
+  }
+}

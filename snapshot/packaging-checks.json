@@ -1,0 +1,93 @@
+{
+  "source_hashes_verified": 349,
+  "python_syntax_files": 257,
+  "credential_pattern_findings": [],
+  "tests": {
+    "summary-stream.json": {
+      "passed": true,
+      "conditions": "identical six-node plan; off-window SRAM/HBM parents, selected child, off-window network drain, selected cross-card network, next-step token; clear cost cache before each run",
+      "results": [
+        {
+          "mode": "summary",
+          "post_filter_event_count": 6,
+          "streamed_event_count": 3,
+          "model_ticks": 16903
+        },
+        {
+          "mode": "detail",
+          "post_filter_event_count": 6,
+          "streamed_event_count": 6,
+          "model_ticks": 16903
+        },
+        {
+          "mode": "none",
+          "post_filter_event_count": 0,
+          "streamed_event_count": 0,
+          "model_ticks": 16903
+        }
+      ],
+      "summary_and_trace_serialization_identical": true
+    },
+    "persistent-state.json": {
+      "passed": true,
+      "scope": "4-byte version validity only; no numerical oracle",
+      "conditions": "256 B workspace; four disjoint 4 B writes, two concurrent 16 B readers, version1 overwrite/read; SRAM first response660 ticks; same event workload with/without ledger",
+      "summary": {
+        "model_ticks": 2676,
+        "model_time_ns": 40.54545454545455,
+        "clock_tick_ns": 0.015151515151515152,
+        "op_count": 10,
+        "event_count": 28,
+        "stale_events": 14,
+        "peak_event_queue": 10,
+        "cache_hits": 0,
+        "cache_misses": 0,
+        "resources": {
+          "SRAM.0.0": 33.792
+        },
+        "core_stages_by_cost_basis": {},
+        "resource_peak_active": {
+          "SRAM.0.0": 4
+        },
+        "staging_peak_per_core_bytes": {},
+        "code_peak_per_core_bytes": {},
+        "resource_core_groups": {
+          "0.0+1": [
+            0
+          ]
+        },
+        "workspace_peak_per_core_bytes": {
+          "0.0": 256
+        },
+        "persistent_state": {
+          "committed_words": 8,
+          "read_words": 12,
+          "word_bytes": 4,
+          "drained": true
+        },
+        "traffic": {
+          "sram_service_bytes": 512
+        },
+        "drained": true,
+        "output_tokens": []
+      },
+      "timing_identical_without_ledger": true,
+      "rejections": {
+        "pending_last_write": "overlapping persistent in-flight accesses",
+        "write_vs_read": "overlapping persistent in-flight accesses",
+        "early_release": "persistent workspace released with in-flight accesses",
+        "stale_read": "persistent read observed missing or stale version",
+        "duplicate_write": "duplicate or regressing persistent write version",
+        "same_address_new_lease": "persistent read observed missing or stale version",
+        "same_core_overlapping_address": "persistent workspace address overlap",
+        "absolute_base_outside_workspace": "invalid persistent workspace lease",
+        "undercharged_service": "persistent access exceeds SRAM service bytes"
+      }
+    }
+  },
+  "initial_packaging_errors": [
+    "summary output parent did not exist; created and reran",
+    "system Python3 was 3.7; used frozen Python3.14.7 instead"
+  ],
+  "note": "No full decode or fresh native rebuild performed for this packaging snapshot."
+}

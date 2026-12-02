@@ -1,0 +1,44 @@
+{
+  "schema_version": "wse-mhc-owner-code-images-1",
+  "catalog_portfolio_sha256": "ae35d722aacb5ab70beb3ba8cf0ac4500c8d1edbe9b385239e45f63965ad56eb",
+  "images": {
+    "mhc-pre": {
+      "elf_sha256": "656203326599893284c0ce487d2c1980297ede0da7400f459e1d704d84dce72f",
+      "source_sha256": "70e642740120001308c118e0d58505aa6940daee41ad714f1f709cd995c7a712",
+      "text_bytes": 52092,
+      "native_manifest_sha256": "6c4a85e1e5f422e05458ae4ac5110cba051fc85d259ff0586f12b235d9f2875a",
+      "program_id": "53c9d79b1d6842ab8a1d",
+      "operation_signature": {
+        "kind": "mhc_stream",
+        "native_opcode": "mhc-pre",
+        "local_witness": "mhc_pre",
+        "shape": [
+          4,
+          5120
+        ],
+        "dtype": "bf16",
+        "layout": "contiguous",
+        "output_dtype": "bf16"
+      }
+    },
+    "mhc-post": {
+      "elf_sha256": "55e86669ffff67cbfc9fe8540ac56fbbbf6a755a4ea087d313b60698b7907ba1",
+      "source_sha256": "7cf974cd5d8d17747977f398ea50186b45db7910a3a237c66a8c525b5a1de1bc",
+      "text_bytes": 46672,
+      "native_manifest_sha256": "5e5c4898c8a71e45a2c6c55a148f5c34ca717784011bbec0f194f26c10061d6b",
+      "program_id": "e55b4875da3e783db729",
+      "operation_signature": {
+        "kind": "mhc_stream",
+        "native_opcode": "mhc-post",
+        "local_witness": "mhc_post",
+        "shape": [
+          4,
+          5120
+        ],
+        "dtype": "bf16",
+        "layout": "contiguous",
+        "output_dtype": "bf16"
+      }
+    }
+  }
+}

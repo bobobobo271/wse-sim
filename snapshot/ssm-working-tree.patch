@@ -1,0 +1,1509 @@
+diff --git a/TimingSim/common/ModelCommon/bus/TlsuL2Bus.h b/TimingSim/common/ModelCommon/bus/TlsuL2Bus.h
+index 8917775..1360027 100644
+--- a/TimingSim/common/ModelCommon/bus/TlsuL2Bus.h
++++ b/TimingSim/common/ModelCommon/bus/TlsuL2Bus.h
+@@ -114,6 +114,7 @@ struct TlsuL2InstReq {
+     uint32_t strideGm = 0;
+     uint8_t srcType = 0;
+     uint8_t dstType = 0;
++    uint8_t cellConversionLayout = 0;
+     int32_t indexLimit = -1;
+     uint32_t accessSize = 0;
+     uint64_t scalarData = 0;
+diff --git a/TimingSim/frontend/bctrl/BIFU.cpp b/TimingSim/frontend/bctrl/BIFU.cpp
+index 7efd200..0de5db0 100644
+--- a/TimingSim/frontend/bctrl/BIFU.cpp
++++ b/TimingSim/frontend/bctrl/BIFU.cpp
+@@ -28,6 +28,10 @@ BlockIFU::BlockIFU()
+ 
+ void BlockIFU::Work()
+ {
++    // In externally timed runs, retirement of the finisher begins draining.
++    // Stop generating speculative fetches; previously accepted memory requests
++    // still progress through the caches, CoreWrapper and SoC to completion.
++    if (GetSim()->coreWrapper && GetSim()->testFinisherSeen) return;
+     if (newIfuSeam != nullptr) {
+         newIfuSeam->Work();
+         return;
+diff --git a/TimingSim/frontend/bctrl/bfu/bfu_common.h b/TimingSim/frontend/bctrl/bfu/bfu_common.h
+index 6692f02..ce33480 100644
+--- a/TimingSim/frontend/bctrl/bfu/bfu_common.h
++++ b/TimingSim/frontend/bctrl/bfu/bfu_common.h
+@@ -114,7 +114,7 @@ struct UBTBEntry {
+         bool taken = (std::find(branchTaken, std::end(branchTaken), br[i].attr) != std::end(branchTaken));
+         return (br[i].vld && ((br[i].attr == BranchType::BLK_BR_COND && br[i].scnt.isTaken()) || taken));
+     }
+-    uint32_t getEntryIdx(uint32_t pc) {
++    uint32_t getEntryIdx(addr_t pc) {
+         uint32_t idx = -1U;
+         for (uint32_t i = 0; i < br.size(); i++) {
+             if (br[i].vld && br[i].pc == pc) {
+@@ -525,7 +525,7 @@ struct HWPFInfo {
+     addr_t pa = 0;
+     uint32_t stid = -1U;
+ 
+-    HWPFInfo(uint32_t va, uint32_t pa, uint32_t stid) : va(va), pa(pa), stid(stid) {}
++    HWPFInfo(addr_t va, addr_t pa, uint32_t stid) : va(va), pa(pa), stid(stid) {}
+ };
+ 
+ using PtrHWPFInfo = std::shared_ptr<HWPFInfo>;
+diff --git a/TimingSim/frontend/rob/SPEROB.cpp b/TimingSim/frontend/rob/SPEROB.cpp
+index b321ac5..7c5a4a1 100644
+--- a/TimingSim/frontend/rob/SPEROB.cpp
++++ b/TimingSim/frontend/rob/SPEROB.cpp
+@@ -1,4 +1,6 @@
+ #include "SPEROB.h"
++#include "common_inc/wrapper/core_wrapper.h"
++#include "frontend/tlsu/TlsuFrontend.h"
+ 
+ #include <cassert>
+ 
+@@ -915,6 +917,22 @@ void SPEROB::commit()
+         }
+         LOG_INFO_M(speTop->machineType, Stage::RE) << " retire entry " << dec << next.commitPtr <<" " << uop.inst
+             << " size " << dec << current.size << " osd size " << dec << current.osdSize;
++        if (GetSim()->coreWrapper && GetSim()->core->configs.soc_private_external &&
++            OpcodeIsStore(uop.inst->opcode) && IsScalarInst(uop.inst->codeLen)) {
++            auto &frontends=GetSim()->core->tlsuFrontends;
++            if(peID>=frontends.size()) throw std::logic_error("missing scalar TLSU frontend");
++            if(!frontends[peID]->ScalarStoreObserved(uop.inst->stid,uop.bid,uop.inst->lsID)) break;
++        }
++        if (GetSim()->coreWrapper && !GetSim()->core->configs.soc_private_external && OpcodeIsStore(uop.inst->opcode) &&
++            IsScalarInst(uop.inst->codeLen)) {
++            const auto& store = uop.inst;
++            const uint32_t dataSrc = GetStoreDataSrcIndex(store->opcode);
++            if (!store->accMemInfo || store->psrcs_.size() <= dataSrc)
++                throw std::logic_error("external scalar store has no completed address/data");
++            if (!GetSim()->coreWrapper->RetireScalarStore(store->stid, store->pc,
++                    store->accMemInfo->accMemAddr, store->psrcs_[dataSrc]->data,
++                    GetLoadStoreBytes(store->opcode))) break;
++        }
+         next.entry[next.commitPtr.val].status = PROBStatus::INST_RETIRED;
+         if (OpcodeIsTileOp(uop.inst->opcode)) {
+             next.entry[next.commitPtr.val].tileOpStatus = TileOpStatus::TILE_OP_RETIRING;
+diff --git a/TimingSim/frontend/tlsu/TlsuFrontend.cpp b/TimingSim/frontend/tlsu/TlsuFrontend.cpp
+index badb37b..977e4bf 100644
+--- a/TimingSim/frontend/tlsu/TlsuFrontend.cpp
++++ b/TimingSim/frontend/tlsu/TlsuFrontend.cpp
+@@ -632,6 +632,16 @@ void TlsuFrontend::HandleL2Responses()
+                 core->bctrl->blockROB.SetTileOpStatus(entry.bid, entry.stid,
+                                                        TileOpStatus::TILE_OP_WRITEBACK);
+             }
++            if (!entry.IsTile()) {
++                if (!response.hasData || response.size != entry.req.size ||
++                    response.size > 8 || response.data.size() < response.size)
++                    throw std::logic_error("shared scalar response missing exact data extent");
++                entry.req.data = 0;
++                for (uint32_t i=0;i<response.size;++i)
++                    entry.req.data |= uint64_t(response.data[i]) << (8*i);
++                entry.sharedDataReady = true;
++                return;
++            }
+             CompleteLiqEntry(entry);
+             LOG_INFO_M(Unit::TMA, Stage::NA) << "l2_load_complete peId=" << peId
+                                              << " stid=" << entry.stid
+@@ -775,6 +785,29 @@ void TlsuFrontend::HandleL1DRefills()
+ 
+ void TlsuFrontend::Xfer()
+ {
++    // Publish shared scalar data on the existing finite IEX return lanes.
++    // The old path marked LIQ DONE but never returned the value, stranding
++    // the scalar ROB on its first external load. No PV read substitutes here.
++    LoadStoreUnit *lsu = ScalarLsu();
++    if (!lsu || !core) return;
++    for (LiqEntry &entry:liq) {
++        if(entry.state!=LiqState::ISSUED || entry.IsTile() ||
++           entry.isPrivate || !entry.sharedDataReady) continue;
++        if(entry.stid>=lsu->lsu_iex_lret_array.size())
++            throw std::logic_error("shared scalar return thread outside lanes");
++        auto &lane=lsu->lsu_iex_lret_array[entry.stid];
++        const uint32_t limit=core->iex[SCALAR_IEX]->configs.iexLdaIqCount;
++        if(lretIssued>=limit || lretIssued>=lane.size()) break;
++        MemReqBus bus=entry.req;
++        bus.data=SignExtend(bus.data,bus.opcode);
++        bus.data_vld=true;
++        bus.isCrossCacheLine=false;
++        bus.lsu_ret_cycle=sim?sim->getCycles():0;
++        lane[lretIssued++]->Write(bus);
++        if(!bus.specWakeup && !bus.stack_vld)
++            core->iex[bus.iexTyp]->setMemWakeup(bus);
++        CompleteLiqEntry(entry);
++    }
+ }
+ 
+ bool TlsuFrontend::BuildInstReq(LiqEntry &entry, TlsuL2InstReq &request)
+@@ -892,6 +925,7 @@ bool TlsuFrontend::BuildInstReq(LiqEntry &entry, TlsuL2InstReq &request)
+     request.strideGm = tile.strideGM;
+     request.srcType = static_cast<uint8_t>(tile.dType);
+     request.dstType = static_cast<uint8_t>(tile.dType);
++    request.cellConversionLayout = static_cast<uint8_t>(tile.layout);
+ 
+     switch (tile.op) {
+         case TileOp::TLOAD:
+@@ -1010,6 +1044,7 @@ bool TlsuFrontend::BuildStoreReq(const ScbEntry &entry, TlsuL2InstReq &request)
+     request.strideGm = tile.strideGM;
+     request.srcType = static_cast<uint8_t>(tile.dType);
+     request.dstType = static_cast<uint8_t>(tile.dType);
++    request.cellConversionLayout = static_cast<uint8_t>(tile.layout);
+ 
+     switch (tile.op) {
+         case TileOp::TSTORE:
+@@ -1437,7 +1472,7 @@ bool TlsuFrontend::NotifyAddrReady(const MemReqBus &req)
+         e.req = req;
+         e.sid = req.sid;
+         e.loadId = req.load_id;
+-        e.isPrivate = IsPrivateAccess(req, e.kind);
++        e.isPrivate = IsPrivateAccess(req, e.kind) && !(core->configs.soc_enable && core->configs.soc_private_external);
+         /* Conservative cacheline interval from the resolved address. */
+         e.iv.clStart = req.addr / cachelineSize;
+         e.iv.clEnd = (req.addr + (req.size ? req.size - 1 : 0)) / cachelineSize;
+@@ -1636,7 +1671,7 @@ bool TlsuFrontend::PipeEntry(const MemReqBus &req, LsKind kind, bool renameReady
+         e.sid = req.sid;
+         e.loadId = req.load_id;
+         e.req = req;
+-        e.isPrivate = IsPrivateAccess(req, kind);
++        e.isPrivate = IsPrivateAccess(req, kind) && !(core->configs.soc_enable && core->configs.soc_private_external);
+         e.allocSeq = ++liqAllocSeq;
+         e.allocCycle = sim ? sim->getCycles() : 0;
+         /* The swim window does NOT open here. LIQ allocation happens at
+@@ -1783,7 +1818,7 @@ bool TlsuFrontend::PipeEntry(const MemReqBus &req, LsKind kind, bool renameReady
+         e.iv.clEnd = (req.addr + (req.size ? req.size - 1 : 0)) / cachelineSize;
+         e.iv.resolved = true;
+         e.isScalar = (kind == LsKind::SCALAR_ST);
+-        e.isPrivate = IsPrivateAccess(req, kind);
++        e.isPrivate = IsPrivateAccess(req, kind) && !(core->configs.soc_enable && core->configs.soc_private_external);
+         e.allocCycle = sim ? sim->getCycles() : 0;
+         /* The swim window does NOT open here -- see the matching comment on
+          * the LIQ side. A tile store takes its STQ entry at B.STOP and then
+@@ -2912,7 +2947,7 @@ void TlsuFrontend::CancelLateSpeculation()
+         if (e.state == LiqState::FREE || e.state == LiqState::DONE) {
+             continue;
+         }
+-        if (!e.isPrivate || e.IsTile() || !e.req.specWakeup) {
++        if (e.IsTile() || !e.req.specWakeup) {
+             continue;
+         }
+         if (++e.specDelay < kUnexpectedDelay) {
+@@ -3387,6 +3422,14 @@ void TlsuFrontend::CheckScbWaw(const ScbEntry &cand, uint32_t candIdx)
+         const bool bothScalar = cand.isScalar && other.isScalar;
+         const bool byteOverlap =
+             AddrOverlap(other.req.addr, other.req.size, cand.req.addr, cand.req.size);
++        const bool mayAlias = (cand.req.blockCmd && cand.req.blockCmd->mayAliasAll) ||
++                              (other.req.blockCmd && other.req.blockCmd->mayAliasAll);
++        if (!byteOverlap && !mayAlias && !bothScalar) {
++            // The ordering gate compares byte extents. Cacheline aliasing is
++            // observable contention, not an out-of-order overlapping write.
++            ++stats.scbWawTileAlias;
++            continue;
++        }
+         if (bothScalar) {
+             ++stats.scbWawScalarAlias;
+             if (byteOverlap) {
+@@ -3973,7 +4016,7 @@ void TlsuFrontend::HandleStoreDataReady(const MemReqBus &req)
+         opened.addrRdy = false;
+         opened.dataRdy = true;
+         opened.isScalar = true;
+-        opened.isPrivate = IsPrivateAccess(req, LsKind::SCALAR_ST);
++        opened.isPrivate = IsPrivateAccess(req, LsKind::SCALAR_ST) && !(core->configs.soc_enable && core->configs.soc_private_external);
+         opened.allocCycle = sim ? sim->getCycles() : 0;
+         /* A3 store gate (PR #275): the STD half opening the entry admits
+          * the store into the STQ as much as the STA half does, so the
+@@ -4103,6 +4146,18 @@ bool TlsuFrontend::CommitStoreToL1(ScbEntry &entry)
+     return true;
+ }
+ 
++bool TlsuFrontend::ScalarStoreObserved(uint32_t stid, ROBID bid, ROBID lsID) const
++{
++    for(const StqEntry &entry:stq)
++        if(!entry.free && !entry.drained && entry.isScalar && entry.stid==stid &&
++           entry.bid==bid && entry.req.lsID==lsID) return false;
++    for(const ScbEntry &entry:scb)
++        if(entry.state!=ScbState::FREE && entry.state!=ScbState::OBSERVED &&
++           entry.isScalar && entry.stid==stid && entry.bid==bid &&
++           entry.req.lsID==lsID) return false;
++    return true;
++}
++
+ void TlsuFrontend::SlideStoreWindow(uint32_t stid)
+ {
+     if (core == nullptr) {
+@@ -5276,6 +5331,7 @@ void TlsuFrontend::ReportStat()
+               << " scb_flush_hit=" << stats.scbFlushHit
+               << " scb_waw_scalar=" << stats.scbWawScalar
+               << " scb_waw_tile=" << stats.scbWawTile
++              << " scb_waw_tile_alias=" << stats.scbWawTileAlias
+               << " nuke=" << stats.nukeCount << std::endl;
+ 
+     /* Unified Top-Down TLSU sub-path view.  Keep the three paths explicit
+diff --git a/TimingSim/frontend/tlsu/TlsuFrontend.h b/TimingSim/frontend/tlsu/TlsuFrontend.h
+index 7f5a20f..12b125f 100644
+--- a/TimingSim/frontend/tlsu/TlsuFrontend.h
++++ b/TimingSim/frontend/tlsu/TlsuFrontend.h
+@@ -93,6 +93,7 @@ public:
+     bool PipeEntry(const MemReqBus &req, LsKind kind, bool renameReady = true);
+     bool CanAcceptLoad() const;
+     bool CanAcceptStore() const;
++    bool ScalarStoreObserved(uint32_t stid, ROBID bid, ROBID lsID) const;
+ 
+     /* ---- issue-side reservation (AS 6.1) ----
+      * "LIQ 条目耗尽时，不从 SISQ 接受新 load 微指令" -- the back-pressure
+diff --git a/TimingSim/frontend/tlsu/TlsuState.h b/TimingSim/frontend/tlsu/TlsuState.h
+index b5185f3..99e9c97 100644
+--- a/TimingSim/frontend/tlsu/TlsuState.h
++++ b/TimingSim/frontend/tlsu/TlsuState.h
+@@ -145,6 +145,9 @@ struct LiqEntry {
+      * A2). Private and shared are parallel systems that do not observe
+      * each other, so this is tested before any interval comparison. */
+     bool        isPrivate = false;
++    // Shared scalar response owns actual returned bytes until the IEX return
++    // lane accepts them. A completed L2 transaction alone does not retire a load.
++    bool        sharedDataReady = false;
+     /* Indexed only: false until BISQ signals tile operand data ready. */
+     bool        tileOperandRdy = true;
+     /* Store only: address / data dual ready bits (D-store, spec 3.3).
+diff --git a/TimingSim/frontend/tlsu/TlsuStats.cpp b/TimingSim/frontend/tlsu/TlsuStats.cpp
+index a829ea4..e23a893 100644
+--- a/TimingSim/frontend/tlsu/TlsuStats.cpp
++++ b/TimingSim/frontend/tlsu/TlsuStats.cpp
+@@ -42,6 +42,7 @@ std::string TlsuStats::Dump() const
+        << " stq_order_hold_cycles=" << storeOrderStqCycles
+        << " stq_nonflush_rid_hold_cycles=" << storeNonFlushRidCycles
+        << " waw_tile=" << scbWawTile
++       << " waw_tile_alias=" << scbWawTileAlias
+        << " liq_orphaned=" << flushOrphaned
+        << " liq_lazy_canceled=" << flushLazyCanceled
+        << "\n"
+diff --git a/TimingSim/frontend/tlsu/TlsuStats.h b/TimingSim/frontend/tlsu/TlsuStats.h
+index 3bcd9ec..449eec3 100644
+--- a/TimingSim/frontend/tlsu/TlsuStats.h
++++ b/TimingSim/frontend/tlsu/TlsuStats.h
+@@ -60,6 +60,8 @@ struct TlsuStats {
+      * Split by kind because the two halves fail for different reasons. */
+     uint64_t scbWawScalar = 0;
+     uint64_t scbWawTile = 0;
++    // Tile intervals share a cacheline, but the byte extents are disjoint.
++    uint64_t scbWawTileAlias = 0;
+     /* Same as scbWawScalar but counting cacheline overlap rather than
+      * byte overlap. The difference between the two is aliasing within a
+      * line -- harmless today, but it is what a byte-exact conflict would
+diff --git a/TimingSim/group/tlsu/L2/l2_agu.cpp b/TimingSim/group/tlsu/L2/l2_agu.cpp
+index e7c608f..9e050f5 100644
+--- a/TimingSim/group/tlsu/L2/l2_agu.cpp
++++ b/TimingSim/group/tlsu/L2/l2_agu.cpp
+@@ -369,6 +369,63 @@ void AGU::LoadInstruction(const InstBufferEntry& entry)
+     ActivateInstruction();
+ }
+ 
++void AGU::RemapCellTransfers(bool store)
++{
++    const auto& e = m_currentEntry;
++    if (e.denseToTileByte.empty()) return;
++    const uint64_t beat = m_config.BEAT_SIZE;
++    std::map<std::pair<uint64_t, uint64_t>, TagReq> mapped;
++    for (const auto& old : m_readReqs) {
++        for (const auto& span : old.returnMapEntries) {
++            for (uint64_t i = 0; i < span.size; ++i) {
++                const uint64_t dense = old.trAddr - e.baseAddrTr +
++                    (store ? span.srcOffset : span.dstOffset) + i;
++                ASSERT(dense < e.denseToTileByte.size());
++                const uint64_t physical = e.denseToTileByte[dense];
++                const uint64_t tileAddr = e.baseAddrTr + physical;
++                const uint64_t aligned = tileAddr & ~(beat - 1);
++                // Stores assemble from the bounded source staging, so one GM
++                // cacheline may gather bytes from several physical tile beats.
++                // Loads still group by destination beat for RWDB completion.
++                const auto key = std::make_pair(store ? uint64_t(0) : aligned, old.gmAddr);
++                auto found = mapped.find(key);
++                if (found == mapped.end()) {
++                    TagReq request = old;
++                    request.trAddr = aligned;
++                    request.returnMapEntries.clear();
++                    request.writeMask.assign(store ? m_config.CACHELINE_SIZE : beat, false);
++                    if (!store) {
++                        // MROB and BYPQ may each own part of this beat.
++                        // Full-beat zero fill in either side would overwrite
++                        // the other's valid bytes. Only mapped bytes are written;
++                        // unused CELL padding is outside the operand rectangle.
++                        request.padFillBeat = false;
++                        request.writeSize = beat;
++                        request.padElement = 0;
++                        request.padElementBytes = 1;
++                    }
++                    found = mapped.emplace(key, request).first;
++                }
++                auto& request = found->second;
++                ReturnMapEntry part;
++                part.srcOffset = store ? tileAddr - aligned : span.srcOffset + i;
++                part.dstOffset = store ? span.dstOffset + i : tileAddr - aligned;
++                part.size = 1;
++                part.mrobEntryIdx = physical / beat;
++                request.writeMask[part.dstOffset] = true;
++                auto& pieces = request.returnMapEntries;
++                if (!pieces.empty() && pieces.back().mrobEntryIdx == part.mrobEntryIdx &&
++                    pieces.back().srcOffset + pieces.back().size == part.srcOffset &&
++                    pieces.back().dstOffset + pieces.back().size == part.dstOffset) {
++                    ++pieces.back().size;
++                } else pieces.push_back(part);
++            }
++        }
++    }
++    m_readReqs.clear();
++    for (const auto& entry : mapped) m_readReqs.push_back(entry.second);
++}
++
+ void AGU::GenerateTLOADAddrs()
+ {
+     const auto& e = m_currentEntry;
+@@ -475,6 +532,7 @@ void AGU::GenerateTLOADAddrs()
+         }
+     }
+ 
++    RemapCellTransfers(false);
+     // Write requests (for MROB sizing): one per GM cacheline
+     // (per-pipeline-request MROB model).  Derive from readReqs so writeMask
+     // matches the cacheline's byte contribution to its target beat.
+@@ -1313,8 +1371,9 @@ void AGU::GenerateTSTOREAddrs()
+     ASSERT(e.strideGm == 0 || rows == 0 ||
+            static_cast<uint64_t>(rows - 1) <=
+                (UINT64_MAX - e.baseAddrGm) / e.strideGm);
+-    const uint64_t sourceBytes =
+-        static_cast<uint64_t>(rows) * e.trRowPitchBytes;
++    const uint64_t sourceBytes = e.denseToTileByte.empty()
++        ? static_cast<uint64_t>(rows) * e.trRowPitchBytes
++        : e.denseToTileByte.size();
+     /* Attach the source tile; requests carry references, the BYPQ
+      * assembles at emit. */
+     if (m_srcStaging != nullptr) {
+@@ -1395,6 +1454,7 @@ void AGU::GenerateTSTOREAddrs()
+         }
+     }
+ 
++    RemapCellTransfers(true);
+     // Per-beat last, same convention as TLOAD (L2_AS §7.7.1: per-beat last
+     // delimits beat boundaries).  The BYPQ releases each beat group only
+     // once its last entry has arrived, so a store with N beats needs N last
+@@ -1402,13 +1462,15 @@ void AGU::GenerateTSTOREAddrs()
+     // beat in the BYPQ and the store never completes.
+     std::map<uint64_t, size_t> beatLastPos;
+     for (size_t i = 0; i < m_readReqs.size(); ++i) {
+-        uint64_t beatId = m_readReqs[i].returnMapEntries.empty()
+-            ? 0 : m_readReqs[i].returnMapEntries.front().mrobEntryIdx;
++        uint64_t beatId = !e.denseToTileByte.empty() ? i :
++            (m_readReqs[i].returnMapEntries.empty()
++                ? 0 : m_readReqs[i].returnMapEntries.front().mrobEntryIdx);
+         beatLastPos[beatId] = i;
+     }
+     for (size_t i = 0; i < m_readReqs.size(); ++i) {
+-        uint64_t beatId = m_readReqs[i].returnMapEntries.empty()
+-            ? 0 : m_readReqs[i].returnMapEntries.front().mrobEntryIdx;
++        uint64_t beatId = !e.denseToTileByte.empty() ? i :
++            (m_readReqs[i].returnMapEntries.empty()
++                ? 0 : m_readReqs[i].returnMapEntries.front().mrobEntryIdx);
+         m_readReqs[i].pipelineId = e.instId;
+         m_readReqs[i].beatId = beatId;
+         m_readReqs[i].reqIdx = i;
+diff --git a/TimingSim/group/tlsu/L2/l2_agu.h b/TimingSim/group/tlsu/L2/l2_agu.h
+index 5cb1762..f7a424d 100644
+--- a/TimingSim/group/tlsu/L2/l2_agu.h
++++ b/TimingSim/group/tlsu/L2/l2_agu.h
+@@ -35,6 +35,7 @@ public:
+     void PrepareInstruction(const InstBufferEntry& entry);
+     void ActivateInstruction();
+     void LoadInstruction(const InstBufferEntry& entry);
++    void RemapCellTransfers(bool store);
+     void SetTagIngressGrant(uint64_t grant) { m_tagIngressGrant = grant; }
+     uint64_t GetTagIngressGrant() const { return m_tagIngressGrant; }
+     bool IsActive() const { return m_active; }
+diff --git a/TimingSim/group/tlsu/L2/l2_bypq.cpp b/TimingSim/group/tlsu/L2/l2_bypq.cpp
+index 8b3772c..d980485 100644
+--- a/TimingSim/group/tlsu/L2/l2_bypq.cpp
++++ b/TimingSim/group/tlsu/L2/l2_bypq.cpp
+@@ -559,6 +559,7 @@ bool BYPQ::EmitOneStore(BypqEntry& entry)
+         payload = entry.writeData;
+     }
+     payload.resize(entry.writeMask.size(), 0);
++    if (externalStore && !externalStore(entry, payload)) return false;
+     if (m_dataSlots != nullptr && entry.dataSlotId != INVALID_SLOT_IDX) {
+         m_dataSlots->WriteMasked(entry.dataSlotId, 0, payload.data(),
+                                  entry.writeMask);
+diff --git a/TimingSim/group/tlsu/L2/l2_bypq.h b/TimingSim/group/tlsu/L2/l2_bypq.h
+index 46a0b60..ae2f7ac 100644
+--- a/TimingSim/group/tlsu/L2/l2_bypq.h
++++ b/TimingSim/group/tlsu/L2/l2_bypq.h
+@@ -5,6 +5,7 @@
+ #include <deque>
+ #include <set>
+ #include <tuple>
++#include <functional>
+ 
+ #include "ModelSpec.h"
+ #include "infra/SimQueue.h"
+@@ -56,6 +57,7 @@ public:
+     DataSlotManager* m_dataSlots = nullptr;
+     // Store-payload staging (owned by L2); null in standalone UTs.
+     L2SrcStaging* m_srcStaging = nullptr;
++    std::function<bool(const BypqEntry&, const std::vector<uint8_t>&)> externalStore;
+     // Data-bank claim board (L2_AS §7.5.2): the banked emit yields to banks
+     // claimed this cycle by BHU fills / writeback reads.  Null = legacy.
+     class DataBankArbiter* m_arbiter = nullptr;
+diff --git a/TimingSim/group/tlsu/L2/l2_inst_buffer.cpp b/TimingSim/group/tlsu/L2/l2_inst_buffer.cpp
+index 4f6581c..9969f03 100644
+--- a/TimingSim/group/tlsu/L2/l2_inst_buffer.cpp
++++ b/TimingSim/group/tlsu/L2/l2_inst_buffer.cpp
+@@ -1,6 +1,7 @@
+ #include "l2_inst_buffer.h"
+ #include "SimSys.h"
+ #include "isa/ISACommon/DataType.h"
++#include "isa/ISACommon/CubeCell.h"
+ #include "l2_agu.h"
+ #include "l2_atomic_ops.h"
+ #include "l2_mrob.h"
+@@ -93,6 +94,30 @@ bool ConvertInstReq(const superScalar::TlsuL2InstReq& request,
+      * inside each consumer — is what lets the AGU stay a pure byte machine
+      * and keeps packed four-bit row widths out of the datapath. */
+     NormalizeTileLayoutBytes(entry);
++    const auto conversion = static_cast<superScalar::TileDataLayout>(request.cellConversionLayout);
++    if (request.cellConversionLayout >= 21 && request.cellConversionLayout <= 26) {
++        const auto layout = CellGridConversionLayout(conversion);
++        const auto dtype = static_cast<superScalar::DataType>(request.srcType);
++        const uint64_t bits = CubeCellElementBits(dtype);
++        ASSERT(bits != 0 && bits <= 32 && (bits != 4 || entry.col % 2 == 0));
++        const uint64_t bytes = entry.row * entry.trRowPitchBytes;
++        ASSERT(bytes <= 65536);
++        entry.denseToTileByte.resize(bytes);
++        std::vector<bool> used(bytes, false);
++        for (uint64_t row = 0; row < entry.row; ++row) {
++            for (uint64_t byte = 0; byte < entry.trRowPitchBytes; ++byte) {
++                const uint64_t col = byte * 8 / bits;
++                uint64_t index = 0;
++                const bool legal = CubeCellPayloadIndex(layout, dtype,
++                    entry.validRow, entry.validCol, row, col, index);
++                ASSERT(legal);
++                const uint64_t offset = index * bits / 8 + (bits >= 8 ? byte % (bits / 8) : 0);
++                ASSERT(offset < bytes && !used[offset]);
++                used[offset] = true;
++                entry.denseToTileByte[row * entry.trRowPitchBytes + byte] = offset;
++            }
++        }
++    }
+ 
+     /* The frontend says whether a mask operand exists. Do not re-derive it from
+      * the address: a mask tile allocated at ptag 0 has CellReg base 0, and
+@@ -365,6 +390,9 @@ void InstBuffer::ReceiveScalarReq(const TlsuL2InstReq& request)
+ 
+     GFUMemReq memoryReq{};
+     memoryReq.vld = true;
++    // This request belongs to SL2 even when its payload is scalar. The
++    // external adapter must return WRSP to release the live SCB entry.
++    memoryReq.lsuTypeId = LSUType::BRIDGE_TABLE;
+     memoryReq.addr = request.baseAddrGm;
+     memoryReq.size = request.accessSize;
+     memoryReq.is_store = request.op == TlsuL2Op::SHARED_SCALAR_STORE;
+diff --git a/TimingSim/group/tlsu/L2/l2_top.cpp b/TimingSim/group/tlsu/L2/l2_top.cpp
+index 9b1de79..7164d95 100644
+--- a/TimingSim/group/tlsu/L2/l2_top.cpp
++++ b/TimingSim/group/tlsu/L2/l2_top.cpp
+@@ -239,6 +239,10 @@ void L2::LogHeartbeat(DumpSignature& signature, const std::string& message)
+ 
+ void L2::Build()
+ {
++    m_bypq->externalStore = [this](const BypqEntry& entry,
++                                   const std::vector<uint8_t>& payload) {
++        return ExternalStore(entry, payload);
++    };
+     LOG_DEBUG_M(Unit::TMA, Stage::NA) << "[TLSU L2] build begin core=" << std::dec << m_coreId
+         << " cycle=" << CurrentCycle(m_sim)
+         << " inst_req_q=" << QueueOccupancy(m_instReqQ)
+@@ -852,8 +856,64 @@ void L2::ReceiveNeutralPriorReq()
+         << " pending=" << m_priorPending.size();
+ }
+ 
++bool L2::ExternalStore(const BypqEntry& entry,
++                       const std::vector<uint8_t>& payload)
++{
++    if (!m_sim || !m_sim->coreWrapper) return true;
++    if (m_externalStorePending) {
++        ASSERT(m_externalStoreInst == entry.instId &&
++               m_externalStoreReq == entry.reqIdx &&
++               m_externalStoreStid == entry.stid);
++        if (!m_externalStoreAck) { ++m_externalStoreWait; return false; }
++        m_externalStorePending = m_externalStoreAck = false;
++        ++m_externalStoreCompleted;
++        ++m_externalStoreTid;
++        ASSERT(m_externalStoreTid < 0xe0000000U);
++        return true;
++    }
++    if (!m_bhuMemReqQ || m_bhuMemReqQ->Full()) {
++        ++m_externalStoreWait;
++        return false;
++    }
++    GFUMemReq request;
++    ASSERT(!payload.empty() && payload.size() <= sizeof(request.data8b));
++    ASSERT(payload.size() == entry.writeMask.size());
++    request.vld = true;
++    request.addr = entry.writeAddr;
++    request.size = static_cast<uint32_t>(payload.size());
++    request.is_store = true;
++    request.is_inst = false;
++    request.tid = m_externalStoreTid;
++    request.lsuTypeId = LSUType::BRIDGE_TABLE;
++    request.requestCycle = m_sim->getCycles();
++    std::memcpy(request.data8b, payload.data(), payload.size());
++    std::memset(request.bitMask, 0, sizeof(request.bitMask));
++    for (size_t i = 0; i < entry.writeMask.size(); ++i)
++        if (entry.writeMask[i]) request.bitMask[i / 64] |= 1ULL << (i % 64);
++    m_bhuMemReqQ->Write(request);
++    m_externalStorePending = true;
++    m_externalStoreInst = entry.instId;
++    m_externalStoreReq = entry.reqIdx;
++    m_externalStoreStid = entry.stid;
++    ++m_externalStoreSubmitted;
++    ++m_externalStoreWait;
++    return false;
++}
++
++void L2::ReceiveExternalStore()
++{
++    if (!m_memRspQ || m_memRspQ->Empty()) return;
++    const auto& response = m_memRspQ->Front();
++    if ((response.tid & 0xf0000000U) != 0xd0000000U) return;
++    ASSERT(m_externalStorePending && !m_externalStoreAck &&
++           response.tid == m_externalStoreTid && response.is_store);
++    m_externalStoreAck = true;
++    m_memRspQ->Pop();
++}
++
+ void L2::Work()
+ {
++    ReceiveExternalStore();
+     if (m_viz) {
+         m_viz->SetCycle(m_sim->getCycles());
+     }
+@@ -1073,6 +1133,7 @@ uint64_t L2::GetAtomStoreDivertCnt() const
+ 
+ bool L2::IsDrainedForTest() const
+ {
++    if (m_externalStorePending) return false;
+     if (m_instBuffer->HasReady() || m_instBuffer->m_hasActive ||
+         m_agu->IsActive() || m_priorBuffer->HasReady() ||
+         m_mrob->AliveCount() != 0 || !m_mrob->Empty() ||
+@@ -1306,6 +1367,9 @@ void L2::Xfer()
+ 
+ void L2::Reset()
+ {
++    ASSERT(!m_externalStorePending && "reset while WSE tile store outstanding");
++    m_externalStoreTid = 0xd0000000U;
++    m_externalStoreSubmitted = m_externalStoreCompleted = m_externalStoreWait = 0;
+     m_workHeartbeatSignature.Invalidate();
+     m_xferHeartbeatSignature.Invalidate();
+     LOG_DEBUG_M(Unit::TMA, Stage::NA) << "[TLSU L2] reset begin core=" << std::dec << m_coreId
+@@ -1375,6 +1439,9 @@ void L2::ReportStat()
+         << " prior_pending=" << m_priorPending.size();
+     auto report = m_sim->getRpt();
+     report->ReportTitle("Streaming L2");
++    report->ReportVal("wse_tile_store_submitted", m_externalStoreSubmitted);
++    report->ReportVal("wse_tile_store_completed", m_externalStoreCompleted);
++    report->ReportVal("wse_tile_store_wait", m_externalStoreWait);
+     report->ReportVal("l2_tr_read_sent", m_instBuffer->GetTrReadSent());
+     report->ReportVal("l2_tr_read_response", m_instBuffer->GetTrReadResponses());
+     report->ReportVal("l2_tr_read_wait_cycles", m_instBuffer->GetTrReadWaitCycles());
+diff --git a/TimingSim/group/tlsu/L2/l2_top.h b/TimingSim/group/tlsu/L2/l2_top.h
+index 7e3025b..e45dec4 100644
+--- a/TimingSim/group/tlsu/L2/l2_top.h
++++ b/TimingSim/group/tlsu/L2/l2_top.h
+@@ -247,6 +247,13 @@ private:
+     std::deque<PriorPending> m_priorPending;
+     std::set<std::pair<uint64_t, uint32_t>> m_canceledInstIds;
+     uint32_t m_nextPriorTid = 0xe0000000U;
++    bool ExternalStore(const BypqEntry&, const std::vector<uint8_t>&);
++    void ReceiveExternalStore();
++    bool m_externalStorePending = false, m_externalStoreAck = false;
++    uint64_t m_externalStoreInst = 0, m_externalStoreReq = 0;
++    uint32_t m_externalStoreStid = 0, m_externalStoreTid = 0xd0000000U;
++    uint64_t m_externalStoreSubmitted = 0, m_externalStoreCompleted = 0;
++    uint64_t m_externalStoreWait = 0;
+ };
+ 
+ } // namespace SL2
+diff --git a/TimingSim/group/tlsu/L2/l2_types.h b/TimingSim/group/tlsu/L2/l2_types.h
+index 01cea30..5b45eec 100644
+--- a/TimingSim/group/tlsu/L2/l2_types.h
++++ b/TimingSim/group/tlsu/L2/l2_types.h
+@@ -1054,6 +1054,7 @@ struct InstBufferEntry {
+      * L2-internal consumers (AGU, L2 IB source-Tile reads) use only
+      * these byte fields and never reinterpret dtype. */
+     uint64_t trRowPitchBytes = 0;  // TR byte pitch between adjacent rows
++    std::vector<uint32_t> denseToTileByte;
+     uint64_t validRowBytes = 0;    // valid bytes per row (GM read / TR write extent)
+     uint64_t baseAddrIndexTr = 0;
+     uint64_t baseAddrDstTr = 0;
+diff --git a/TimingSim/pe/cube/CubeCore.cpp b/TimingSim/pe/cube/CubeCore.cpp
+index dff3389..34169be 100644
+--- a/TimingSim/pe/cube/CubeCore.cpp
++++ b/TimingSim/pe/cube/CubeCore.cpp
+@@ -22,6 +22,17 @@ CubeUop::CubeUop() : uid(GetInstNextUid()) {}
+ 
+ CubeUop::~CubeUop() {}
+ 
++// Canonical local right operands use KxN CUBE_N8, independently of A/D.
++static bool LocalBN8(const MatrixManager& mm)
++{
++    if (mm.src1IsShared || !mm.blockCmd) return false;
++    for (const auto& src : mm.blockCmd->srcs) {
++        if (src && src->baseAddr == mm.src1 && src->tileInfo &&
++            src->tileInfo->layout == TileLayout::CUBE_N8) return true;
++    }
++    return false;
++}
++
+ // FP4 N-split: number of 256B (M16×N4) halves actually emitted for the uopC at
+ // nTile. Normally 2 (or 1 for non-4-bit); the last N-tile can be a tail with
+ // fewer valid columns — a half whose 4 columns are ENTIRELY beyond mm.n must
+@@ -2612,6 +2623,30 @@ void CubeCore::MoveData2L0Buffer(TileLoadInfo loadInfo, uint8_t* dataPtr)
+     }
+     if (loadInfo.bufferType == "L0B" && loadInfo.uop) {
+         MatrixManager& mm = bidCubeSMMap[loadInfo.uop->stid][loadInfo.uop->bid];
++        if (LocalBN8(mm)) {
++            const uint64_t bits = CubeCellElementBits(mm.src1Type);
++            const uint64_t k0 = loadInfo.uop->srcB.first * mm.tileSizeKElem;
++            const uint64_t n0 = loadInfo.uop->srcB.second * mm.tileSizeN;
++            const uint64_t responseBit = loadInfo.offset * 128 * 8;
++            for (uint64_t n = n0; n < std::min(mm.n, n0 + mm.tileSizeN); ++n) {
++                for (uint64_t k = k0; k < std::min(mm.k, k0 + mm.tileSizeKElem); ++k) {
++                    uint64_t index = 0;
++                    ASSERT(CubeCellPayloadIndex(TileLayout::CUBE_N8, mm.src1Type,
++                                               mm.k, mm.n, k, n, index));
++                    const uint64_t sourceBit = index * bits;
++                    if (sourceBit < responseBit ||
++                        sourceBit + bits > responseBit + loadInfo.req.GetSize() * 8) continue;
++                    const uint64_t targetBit = (n - n0) * mm.tileSizeKElem * bits + (k - k0) * bits;
++                    ASSERT(targetBit + bits <= loadInfo.bufferPtr->data.size() * 8);
++                    for (uint64_t b = 0; b < bits; ++b) {
++                        const uint64_t si = sourceBit - responseBit + b, di = targetBit + b;
++                        auto& dst = loadInfo.bufferPtr->data[di / 8];
++                        dst = (dst & ~(1u << (di % 8))) | (((dataPtr[si / 8] >> (si % 8)) & 1u) << (di % 8));
++                    }
++                }
++            }
++            return;
++        }
+         uint64_t kPerCell = kPerCellOf(mm.tileLayout, mm.src1Type);
+         uint64_t batchNum = mm.cellRows / mm.tileSizeN;
+         if (batchNum == 0) batchNum = 1;
+@@ -4182,7 +4217,7 @@ bool CubeCore::FindSameBTile(uint64_t threadId, shared_ptr<CubeUop> uop)
+                 ? std::max<uint64_t>(1, mm.n / mm.tileSizeN)
+                 : mm.cellRows / mm.tileSizeN;
+             if (uopsPerBXfer == 0) uopsPerBXfer = 1;
+-            uop->l0BDataOffset = mm.src1IsShared ? 0
++            uop->l0BDataOffset = (mm.src1IsShared || LocalBN8(mm)) ? 0
+                 : (uop->srcB.second % uopsPerBXfer) * mm.srcBTileDataSize;
+             UpdateL0BLRU(i);
+             if (uop->renameCycle == 0) {
+@@ -4191,6 +4226,7 @@ bool CubeCore::FindSameBTile(uint64_t threadId, shared_ptr<CubeUop> uop)
+             return true;
+         }
+     }
++    if (LocalBN8(mm)) return false;  // N8 entry contains one N-fractal.
+     // Pass 2: clause ② — tileRegAddr match (same batch, different N-tile).
+     for (size_t i = 0; i < L0B[threadId].size(); i++) {
+         if (L0B[threadId][i].free) continue;
+@@ -4211,7 +4247,7 @@ bool CubeCore::FindSameBTile(uint64_t threadId, shared_ptr<CubeUop> uop)
+             }
+             uint64_t uopsPerBXfer = mm.cellRows / mm.tileSizeN;
+             if (uopsPerBXfer == 0) uopsPerBXfer = 1;
+-            uop->l0BDataOffset = mm.src1IsShared ? 0
++            uop->l0BDataOffset = (mm.src1IsShared || LocalBN8(mm)) ? 0
+                 : (uop->srcB.second % uopsPerBXfer) * mm.srcBTileDataSize;
+             UpdateL0BLRU(i);
+             if (uop->renameCycle == 0) {
+@@ -5273,6 +5309,54 @@ void CubeCore::GenL0BLoadReq(uint64_t threadId, shared_ptr<CubeUop> uop)
+     }
+     MatrixManager& mm = bidCubeSMMap[uop->stid][uop->bid];
+     const uint64_t dataWidth = GetIfaceDataWidth();
++    if (LocalBN8(mm)) {
++        ASSERT(dataWidth == 128 && "N8 local reader currently uses a 128-byte CellReg port");
++        const uint64_t bits = CubeCellElementBits(mm.src1Type);
++        const uint64_t k0 = uop->srcB.first * mm.tileSizeKElem;
++        const uint64_t n0 = uop->srcB.second * mm.tileSizeN;
++        std::set<uint64_t> cells;
++        for (uint64_t n = n0; n < std::min(mm.n, n0 + mm.tileSizeN); ++n) {
++            for (uint64_t k = k0; k < std::min(mm.k, k0 + mm.tileSizeKElem); ++k) {
++                uint64_t index = 0;
++                ASSERT(CubeCellPayloadIndex(TileLayout::CUBE_N8, mm.src1Type,
++                                           mm.k, mm.n, k, n, index));
++                cells.insert(index * bits / 1024);
++            }
++        }
++        if (tileLoadReqBuffer[threadId].toBeOverflow(cells.size())) return;
++        auto& buffer = L0B[threadId][uop->l0BBufferIndex];
++        uop->l0BDataOffset = 0;
++        buffer.tileRegAddr = mm.src1 + *cells.begin() * 128;
++        for (uint64_t cell : cells) {
++            CubeTileRegLdReq req;
++            req.SetStid(uop->stid);
++            req.cubeUopIndex = uop->globleUopIndex;
++            req.SetLdType(LdType::DATA);
++            req.cubeTileIndex = uop->srcB;
++            req.SetSize(128);
++            req.SetSrc((mm.src1 + cell * 128) / GetSim()->core->tileUtils.configs.bank_element_size);
++            TileLoadInfo info;
++            info.bufferType = "L0B";
++            info.req = req;
++            info.bid = uop->bid;
++            info.bufferPtr = &buffer;
++            info.bufferPtr->loadCount++;
++            info.offset = cell;
++            info.copySize = 128;
++            info.tileOpIndex = uop->uopIndex;
++            info.uop = uop;
++            info.accFlg = uop->accChainId;
++            info.stid = uop->stid;
++            uop->uopLoadGenCount++;
++            GenCubeTLPipeView(info, uop);
++            tileLoadReqBuffer[threadId].Write(info);
++            cubeStats->RecordCellRegLoad(CubeCellLoadKind::TILE_B, 128);
++            if (core->pTracer->IsEnabled()) core->pTracer->PushInstrEvent(mm.bid, uop, InstrEvent::REQ);
++            cubeStats->totalLoadCount++;
++        }
++        uop->genL0BLoad = false;
++        return;
++    }
+     uint64_t elementWidth = BytesOf(mm.src1Type);
+     // Layout-driven cell geometry (2026-09-23): M32 batch-8 (32/tileSizeN=8
+     // n-uops share 8 cells); M16 cell = 16 rows → uopsPerXfer halved.
+@@ -7615,6 +7699,17 @@ void CubeCore::CalcTileMul(uint64_t threadId, shared_ptr<CubeUop> uop)
+     MaskLeftTile(uop, tileA);
+     MaskRightTile(uop, tileB);
+     MaskCTile(uop, tileC);
++    if (getenv("GFSIM_CUBE_OPERAND_DEBUG")) {
++        fprintf(stderr, "CUBE operands bid=%u m=%lu n=%lu k=%lu layout=%u\n",
++                unsigned(uop->bid), mm.m, mm.n, mm.k, unsigned(mm.tileLayout));
++        for (const auto* matrix : {&tileA, &tileB}) {
++            for (const auto& row : *matrix) {
++                for (auto value : row) fprintf(stderr, "%08lx ", value);
++                fprintf(stderr, "\n");
++            }
++            fprintf(stderr, "---\n");
++        }
++    }
+     // CScale: per-row accumulator scale (B.FPATR bit 9). Applied to tileC
+     // initial value before K-loop (pre-MAC). Timing-free (no extra cycle).
+     // C = C * 2^(-CScale[m]). Only for TMATMUL_ACC / TMATMULMX_ACC (FP32 acc).
+diff --git a/TimingSim/pe/vec/VecCompute.h b/TimingSim/pe/vec/VecCompute.h
+index 594fd2f..bfab3d9 100644
+--- a/TimingSim/pe/vec/VecCompute.h
++++ b/TimingSim/pe/vec/VecCompute.h
+@@ -1709,11 +1709,24 @@ public:
+         }
+         const uint64_t srcBits = CubeCellElementBits(srcDt);
+         const uint64_t dstBits = CubeCellElementBits(dstDt);
+-        if (srcBits == 0U || dstBits == 0U || srcBits == dstBits) {
++        if (srcBits == 0U || dstBits == 0U || srcDt == dstDt) {
+             std::memcpy(dst, s0, VEC_CELL_GRANULARITY);
+             return;
+         }
+         const FloatRoundMode roundMode = TcvtRoundMode(uop, srcDt, dstDt);
++        // Equal storage width does not imply equal numeric encoding. FP32
++        // -> INT32, for example, produces token/lookup indices. Retain the
++        // normal per-CELL uop timing and convert each element numerically.
++        if (srcBits == dstBits && srcBits >= 8U) {
++            const uint64_t bytes = srcBits / 8U;
++            for (uint64_t offset = 0U; offset < VEC_CELL_GRANULARITY; offset += bytes) {
++                uint64_t raw = 0U;
++                std::memcpy(&raw, s0 + offset, bytes);
++                raw = TcvtElement(srcDt, dstDt, raw, roundMode);
++                std::memcpy(dst + offset, &raw, bytes);
++            }
++            return;
++        }
+         const uint64_t dstElemsPerCell = VEC_CELL_GRANULARITY * 8U / dstBits;
+         // 放置按源 tile 布局（Stage 4，2026-09-23）：M16 cell = 16 行 ×
+         // (64/bits) 列（行主序交错，word w = (行 w/srcCols, 列 w%srcCols)）；
+diff --git a/TimingSim/pe/vec/VecPipe.h b/TimingSim/pe/vec/VecPipe.h
+index 4cf34ce..28d53fd 100644
+--- a/TimingSim/pe/vec/VecPipe.h
++++ b/TimingSim/pe/vec/VecPipe.h
+@@ -1,7 +1,10 @@
+ #ifndef BLOCKISA_MODEL_VEC_PIPE_H
+ #define BLOCKISA_MODEL_VEC_PIPE_H
+ 
++#include <algorithm>
+ #include <cstdint>
++#include <limits>
++#include <stdexcept>
+ #include <memory>
+ #include <string>
+ #include <vector>
+@@ -10,28 +13,10 @@
+ 
+ namespace superScalar {
+ 
+-/**
+- * @brief VEC 本地执行资源使用的通用定时流水模型。
+- *
+- * `VecTop` 分别实例化本类作为 ALU、FMA 和 LNEXP 三条本地执行 pipe。当前实现并没有
+- * 为每个延迟拍建立显式的 stage register，而是把每个已派发的 `VecUop` 保存为一个
+- * `Inflight` 条目，并在每次 `Advance()` 时统一递减其 `remaining` 倒计时。因此：
+- *
+- * - `depth_` 限制的是同时驻留的 uop 数量，不是物理流水级数；
+- * - 不同 uop 可以携带不同的 `uop->latency`，因而允许后入队的短延迟 uop 先完成；
+- * - `HasCompleted()`/`PopCompleted()` 会扫描整个 `inflight_`，并非只检查容器头部。
+- *
+- * 本类不是 `SimObj`，自身没有 `Work()`/`Xfer()`。它由 `VecTop::Work()` 直接调用：
+- * `Write2DstBuffer()` 先观察上一拍已经归零的条目，`CalPipes()` 再递减倒计时，
+- * `IssueUop()` 最后才 `Push()` 新条目。若在周期 D 派发一个延迟为 L 的 uop，
+- * Push 装载 L-1 个后续推进拍；当前无反压路径会在 D+L 的
+- * `Write2DstBuffer()` 中被取出，因此 issue→result 的 `EXEC` duration 精确等于
+- * valu_info v2.0 的 K 列 latency。latency=1 时条目入队即为倒计时 0，但本拍完成端已经运行过，
+- * 仍只能在 D+1 被取出。这里的内部推进不构成额外的 `Xfer` 锁存；真正跨
+- * `SimObj` 的可见性仍由外围 `SimQueue` 或 `SharedExecUnit::Xfer()` 等接口保证。
+- * 三个实例均由各自 VecTop 独占，所以 depth_ 是单 PE、单 pipe 的在途容量。
+- * 一个 remaining==0 但尚未 PopCompleted() 的结果仍占槽；出口因 DstBuf 反压
+- * 不能接收时，该 pipe 不会借其他 PE/其他 pipe 的空槽继续扩容。
++/** Fixed-latency execution queue with local advancement deadlines.
++ * The original VecTop completion-before-Advance-before-Push order is unchanged.
++ * See modelSpec/event_wait_modeling_spec.md. Advance(n) may skip only a known
++ * event-free interval; ordinary VecTop still advances one boundary at a time.
+  */
+ class VecPipe {
+ public:
+@@ -77,32 +62,26 @@ public:
+         uint32_t lat = (uop->latency > 0) ? uop->latency : latency_;
+         Inflight f;
+         f.uop = uop;
+-        f.remaining = (lat > 0) ? (lat - 1) : 0;
++        f.readyAdvance = advance_ + ((lat > 0) ? (lat - 1) : 0);
++        nextReady_ = std::min(nextReady_, f.readyAdvance);
+         f.completeCycle = curCycle + lat;
+         inflight_.push_back(f);
+     }
+ 
+-    // 推进一个执行拍。已经为 0 的完成条目保持为 0，等待完成端取走，不会发生无符号下溢。
+-    void Advance()
+-    {
+-        for (auto& f : inflight_) {
+-            if (f.remaining > 0) {
+-                f.remaining--;
+-            }
+-        }
++    // Work-boundary ordinal, independent of the trace's absolute core cycle.
++    void Advance(uint64_t count = 1) {
++        if (count > std::numeric_limits<uint64_t>::max() - advance_)
++            throw std::overflow_error("VecPipe advancement overflow");
++        advance_ += count;
+     }
+ 
+-    // 只要任意在途条目的倒计时已经归零，就表示完成端至少有一个候选结果。
+-    bool HasCompleted() const
+-    {
+-        for (const auto& f : inflight_) {
+-            if (f.remaining == 0) {
+-                return true;
+-            }
+-        }
+-        return false;
++    uint64_t NextAdvance() const {
++        if (inflight_.empty()) return std::numeric_limits<uint64_t>::max();
++        return nextReady_ <= advance_ ? 0 : nextReady_ - advance_;
+     }
+ 
++    bool HasCompleted() const { return !inflight_.empty() && nextReady_ <= advance_; }
++
+     /**
+      * @brief 取出按 `inflight_` 扫描顺序遇到的第一个已完成 uop。
+      *
+@@ -113,13 +92,14 @@ public:
+     VecUopPtr PopCompleted()
+     {
+         for (auto it = inflight_.begin(); it != inflight_.end(); ++it) {
+-            if (it->remaining == 0) {
++            if (it->readyAdvance <= advance_) {
+                 VecUopPtr u = it->uop;
+                 uint64_t cc = it->completeCycle;
+                 if (u->cycleInfo) {
+                     u->cycleInfo->completeCycle = cc;
+                 }
+                 inflight_.erase(it);
++                RefreshDeadline();
+                 return u;
+             }
+         }
+@@ -143,16 +123,23 @@ public:
+                 ++it;
+             }
+         }
++        RefreshDeadline();
+     }
+ 
+ private:
+-    // 一个逻辑在途槽：同时保存数据对象、剩余执行拍数以及入队时预测的完成周期。
++    void RefreshDeadline() {
++        nextReady_ = std::numeric_limits<uint64_t>::max();
++        for (const auto& item : inflight_) nextReady_ = std::min(nextReady_, item.readyAdvance);
++    }
++    uint64_t advance_ = 0;
++    uint64_t nextReady_ = std::numeric_limits<uint64_t>::max();
++    // 一个逻辑在途槽：同时保存数据对象、到期推进序号以及入队时预测的完成周期。
+     struct Inflight {
+         // CELL 级微操作及其源/目的数据、命令和周期信息，使用 shared_ptr 保持对象存活。
+         VecUopPtr uop;
+ 
+-        // 尚需执行的 Advance 次数；归零后等待 PopCompleted() 收集。
+-        uint32_t remaining = 0;
++        // 到期推进序号；到期后仍占槽，等待 PopCompleted()。
++        uint64_t readyAdvance = 0;
+ 
+         // Push 时记录的 curCycle + 有效延迟，用于 cycleInfo 记账，不随实际出口阻塞递增。
+         uint64_t completeCycle = 0;
+diff --git a/TimingSim/pe/vec/VecTileSplit.cpp b/TimingSim/pe/vec/VecTileSplit.cpp
+index b5c6dd6..f02c7b9 100644
+--- a/TimingSim/pe/vec/VecTileSplit.cpp
++++ b/TimingSim/pe/vec/VecTileSplit.cpp
+@@ -298,7 +298,7 @@ uint32_t VecTileSplit::CalCellCount(const BlockCommandPtr& cmd) const
+             ? ((srcBits >= dstBits) ? srcBits / dstBits : dstBits / srcBits)
+             : 0U;
+         const bool widen2 = dstType != DataType::INVALID &&
+-            (dstBits > srcBits) && (ratio == 2U);
++            (dstBits > srcBits) && (ratio == 2U || ratio == 4U || ratio == 8U);
+         if (widen2) {
+             const uint64_t byteCount =
+                 (cmd->lb0 * cmd->lb1 * dstBits + 7U) / 8U;
+@@ -534,7 +534,7 @@ VecUopPtr VecTileSplit::GenerateCellUop(const BlockCommandPtr& cmd, uint32_t cel
+             ? ((narrow) ? srcBits / dstBits : dstBits / srcBits)
+             : 0U;
+         if (dstType != DataType::INVALID &&
+-            narrow && (ratio == 2U || ratio == 4U)) {
++            narrow && (ratio == 2U || ratio == 4U || ratio == 8U)) {
+             // 写穿透链：链 id = dst cell（cellIdx / R）、链内序 = cellIdx % R
+             // （同时是 src1 的期望写序号）。每 uop 读 src cell cellIdx
+             // （槽 0）；链中/链尾（k≥1）另有槽 1 = partial（前驱结果，
+@@ -560,14 +560,14 @@ VecUopPtr VecTileSplit::GenerateCellUop(const BlockCommandPtr& cmd, uint32_t cel
+             uop->srcInfoStaticReady = true;   // srcAddrStatic 由 VecTop 补齐
+             return uop;   // 跳过 ConfigureCvtDestination（新路径）
+         }
+-        if (dstType != DataType::INVALID && !narrow && ratio == 2U) {
++        if (dstType != DataType::INVALID && !narrow && (ratio == 2U || ratio == 4U || ratio == 8U)) {
+             const TileOperandPtr& src = cmd->srcs[0];
+             // 宽化 1:2：读 1 个 src cell（srcCellIdx = cellIdx / 2），
+             // Compute 按 cellIdx % 2 取对应半。
+             uop->dstOffset =
+                 static_cast<uint64_t>(cellIdx) * VEC_CELL_GRANULARITY;
+             uop->offset = uop->dstOffset;
+-            const uint32_t srcCellIdx = cellIdx / 2U;
++            const uint32_t srcCellIdx = cellIdx / static_cast<uint32_t>(ratio);
+             uop->srcCell[0].handType = src->handType;
+             uop->srcCell[0].tileTag =
+                 static_cast<uint32_t>(src->tileTag);
+diff --git a/TimingSim/pe/vec/VecTop.cpp b/TimingSim/pe/vec/VecTop.cpp
+index d8628be..929581f 100644
+--- a/TimingSim/pe/vec/VecTop.cpp
++++ b/TimingSim/pe/vec/VecTop.cpp
+@@ -45,7 +45,7 @@ static bool IsTcvtChainUop(const VecUopPtr& uop)
+     if (sb == 0U || db == 0U) {
+         return false;
+     }
+-    return sb > db && (sb / db == 2U || sb / db == 4U);
++    return sb > db && (sb / db == 2U || sb / db == 4U || sb / db == 8U);
+ }
+ 
+ // TCVT 写穿透链的链尾 uop（链内序 = R-1）：链尾写才是最终写——置 cell
+@@ -1020,8 +1020,7 @@ VecTop::SplitSlotStep VecTop::SplitOneUopFromSlot(uint32_t slotIdx,
+                 // dst 中间列：cell 模式由 CELL 写 wakeup 逐列置位；tile 模式
+                 // 由静态 SRC_SEL 唤醒覆盖（直写落位时序保证 MISS 读安全）。
+                 uop->srcCell[s].cellTracked =
+-                    desc.srcFromDst ? (splitGroupSize != 0U)
+-                                    : srcOp->cellTracked;
++                    desc.srcFromDst ? true : srcOp->cellTracked;
+                 const uint64_t addr =
+                     base + static_cast<uint64_t>(desc.srcCol[s]) *
+                                VEC_CELL_GRANULARITY;
+@@ -2139,7 +2138,15 @@ bool VecTop::StaticIssueFrom(uint32_t cls, const StaticPipelineSlot* fmaWinner)
+             }
+             // TEMP_TAG 查询（含去重源，同地址同结果）：HIT → 无 bank 访问。
+             uint32_t tempId = 0U;
+-            if (StaticTempLookup(cls, u->srcAddrStatic[sc], tempId)) {
++            // A TEMP tag hit is consumed six stages later at SRC_SEL. The
++            // FIFO can replace one entry per cycle in the meantime. Entries
++            // in that victim window must use the ordinary timed CELL path;
++            // merely retaining their slot number can read a different uop.
++            // These oldest entries have already passed WB (five cycles after
++            // insertion), so the normal bank read observes committed data.
++            const uint32_t tempDepth = static_cast<uint32_t>(fmaTemp.size());
++            if (StaticTempLookup(cls, u->srcAddrStatic[sc], tempId) &&
++                (tempId + tempDepth - staticTempNext[cls]) % tempDepth >= 6U) {
+                 loc[sc] = StaticSrcLoc::TEMP;
+                 hitId[sc] = tempId;
+                 continue;
+@@ -3075,6 +3082,9 @@ void VecTop::StaticAdvancePipeline(std::array<StaticPipelineSlot, 11>& slots,
+                     }
+                     const uint32_t raw = uop->srcRawIdxStatic[sc];
+                     if (src.srcLoc[sc] == StaticSrcLoc::TEMP) {
++                        ASSERT(ring[src.srcTempId[sc]].valid &&
++                               ring[src.srcTempId[sc]].addr == src.srcAddr[sc] &&
++                               "TEMP source was replaced before SRC_SEL");
+                         std::memcpy(uop->srcData[raw],
+                                     ring[src.srcTempId[sc]].data,
+                                     VEC_CELL_GRANULARITY);
+@@ -7002,7 +7012,7 @@ uint32_t VecTop::AdvanceTcvtChainSeq(const VecUopPtr& uop)
+         return 0U;
+     }
+     uint8_t& seq = it->second.tcvtChainSeq[dstAddr];
+-    if (seq < 3U) {
++    if (seq < 7U) {
+         seq++;
+     }
+     return seq;
+diff --git a/TimingSim/pe/vec/VecValuInfo.h b/TimingSim/pe/vec/VecValuInfo.h
+index 9d1c8d9..6fd349f 100644
+--- a/TimingSim/pe/vec/VecValuInfo.h
++++ b/TimingSim/pe/vec/VecValuInfo.h
+@@ -534,7 +534,7 @@ public:
+         if (sb == 0U || db == 0U || sb == db) {
+             return false;
+         }
+-        return sb > db ? (sb / db == 2U || sb / db == 4U) : (db / sb == 2U);
++        return sb > db ? (sb / db == 2U || sb / db == 4U || sb / db == 8U) : (db / sb == 2U || db / sb == 4U || db / sb == 8U);
+     }
+ 
+     /**
+diff --git a/TimingSim/pe/vec/shared/SharedPipe.h b/TimingSim/pe/vec/shared/SharedPipe.h
+index 2ab56dc..bae56ef 100644
+--- a/TimingSim/pe/vec/shared/SharedPipe.h
++++ b/TimingSim/pe/vec/shared/SharedPipe.h
+@@ -1,7 +1,10 @@
+ #ifndef BLOCKISA_MODEL_SHARED_PIPE_H
+ #define BLOCKISA_MODEL_SHARED_PIPE_H
+ 
++#include <algorithm>
+ #include <cstdint>
++#include <limits>
++#include <stdexcept>
+ #include <memory>
+ #include <vector>
+ 
+@@ -18,11 +21,11 @@ namespace superScalar {
+  *                         -> VecCompute/WQ_SHARED
+  *
+  * 这里的“Pipe”是定时模型，不是逐级保存数据的 RTL 流水寄存器：
+- * - 每个请求只保存一份 VecSharedReq 和独立的 remaining 倒计时；非零
++ * - 每个请求只保存一份 VecSharedReq 和独立的 readyAdvance 到期序号；非零
+  *   `uop->latency` 在 `sharedLatencyIncludesHandoffs=true` 时是统一的
+  *   IssueUop→DstBuf 可见延迟，Push() 会扣除共享路径固定的三拍请求/完成交接；
+  *   legacy/表外请求保持使用配置的内部倒计时；
+- * - Advance() 每调用一次，所有在途请求同时前进一步；
++ * - Advance(n) 一次推进 n 个本地边沿；不改变完成检查所在的 Work 阶段；
+  * - vector 的容量 depth_ 表示最多允许多少个请求在途，并不表示每拍接收
+  *   带宽；接收带宽由上层 SharedExecUnit::issueWidth_ 另行限制；
+  * - 完成项仍占用 depth_，直到调用 DropCompleted()/PopCompleted() 删除。
+@@ -76,30 +79,30 @@ public:
+         }
+         Inflight f;
+         f.req = r;
+-        f.remaining = internalLatency;
++        f.readyAdvance = advance_ + internalLatency;
++        nextReady_ = std::min(nextReady_, f.readyAdvance);
+         f.completeCycle = curCycle + internalLatency;
+         inflight_.push_back(f);
+     }
+ 
+-    // 模拟经过一个执行周期；已经为 0 的项保持为 0，等待下游接收。
+-    void Advance()
++    // Local ordinal preserves completion-before-Advance in SharedExecUnit.
++    // Advance(n>1) requires no intervening input/flush/output event.
++    void Advance(uint64_t count = 1)
+     {
+-        for (auto& f : inflight_) {
+-            if (f.remaining > 0) {
+-                f.remaining--;
+-            }
+-        }
++        if (count > std::numeric_limits<uint64_t>::max() - advance_)
++            throw std::overflow_error("SharedPipe advancement overflow");
++        advance_ += count;
++    }
++
++    uint64_t NextAdvance() const
++    {
++        if (inflight_.empty()) return std::numeric_limits<uint64_t>::max();
++        return nextReady_ <= advance_ ? 0 : nextReady_ - advance_;
+     }
+ 
+-    // 是否至少有一个请求完成；不修改队列，可用于“先看再决定是否出队”。
+     bool HasCompleted() const
+     {
+-        for (const auto& f : inflight_) {
+-            if (f.remaining == 0) {
+-                return true;
+-            }
+-        }
+-        return false;
++        return !inflight_.empty() && nextReady_ <= advance_;
+     }
+ 
+     /**
+@@ -113,9 +116,10 @@ public:
+     VecSharedReq PopCompleted()
+     {
+         for (auto it = inflight_.begin(); it != inflight_.end(); ++it) {
+-            if (it->remaining == 0) {
++            if (it->readyAdvance <= advance_) {
+                 VecSharedReq r = it->req;
+                 inflight_.erase(it);
++                RefreshDeadline();
+                 return r;
+             }
+         }
+@@ -133,7 +137,7 @@ public:
+     VecSharedReq PeekCompleted() const
+     {
+         for (const auto& f : inflight_) {
+-            if (f.remaining == 0) {
++            if (f.readyAdvance <= advance_) {
+                 return f.req;
+             }
+         }
+@@ -144,18 +148,26 @@ public:
+     void DropCompleted()
+     {
+         for (auto it = inflight_.begin(); it != inflight_.end(); ++it) {
+-            if (it->remaining == 0) {
++            if (it->readyAdvance <= advance_) {
+                 inflight_.erase(it);
++                RefreshDeadline();
+                 return;
+             }
+         }
+     }
+ 
+ private:
++    void RefreshDeadline()
++    {
++        nextReady_ = std::numeric_limits<uint64_t>::max();
++        for (const auto& item : inflight_) nextReady_ = std::min(nextReady_, item.readyAdvance);
++    }
++    uint64_t advance_ = 0;
++    uint64_t nextReady_ = std::numeric_limits<uint64_t>::max();
+     // 一个共享请求在定时流水中的全部状态；请求中的 uop 由 shared_ptr 保活。
+     struct Inflight {
+         VecSharedReq req;             // uop、来源 PE 标记及 SharedOp 子类型
+-        uint32_t remaining = 0;       // 每次 Advance() 递减，0 表示执行延迟已到
++        uint64_t readyAdvance = 0;    // 到期推进序号；到期未收集仍占槽
+         uint64_t completeCycle = 0;   // 理论入队周期+延迟；当前仅记录，未参与控制
+     };
+     std::vector<Inflight> inflight_;  // 按 Push 顺序保存；删除完成项时保持其余顺序
+diff --git a/common_inc/superscalarNpuSim/superscalar_npu_core.cpp b/common_inc/superscalarNpuSim/superscalar_npu_core.cpp
+index b529fd5..4940d1c 100644
+--- a/common_inc/superscalarNpuSim/superscalar_npu_core.cpp
++++ b/common_inc/superscalarNpuSim/superscalar_npu_core.cpp
+@@ -236,6 +236,25 @@ std::unique_ptr<superScalar::SimSys> SuperScalarNpuCore::build_session(
+     superScalar::SessionBuildRequest request;
+     request.soc = soc_;
+     request.config_overrides = config;
++    bool traceSelected = true;
++    if (const char* selected = getenv("GFSIM_CORE_TRACE_IDS")) {
++        traceSelected = false;
++        std::istringstream ids(selected);
++        std::string token;
++        while (std::getline(ids, token, ',')) {
++            size_t end = 0;
++            const auto id = std::stoull(token, &end);
++            if (end != token.size()) throw std::invalid_argument("invalid trace core selection");
++            traceSelected |= id == core_id_;
++        }
++    }
++    if (const char* prefix = traceSelected ? getenv("GFSIM_CORE_TRACE_PREFIX") : nullptr) {
++        const std::string path = std::string(prefix) + ".core" + std::to_string(core_id_);
++        request.config_overrides.push_back("dfx.printPipeView=true");
++        request.config_overrides.push_back("dfx.recordDepency=true");
++        request.config_overrides.push_back("dfx.pipeViewOutFile=" + path + ".pipeview.log");
++        sim->InitSwimLaneLogger(path + ".swimlane.json");
++    }
+     /* buildSystem() defaults core.soc_enable on whenever a SoC endpoint is
+      * injected. The adapter's backend contract predates that default (scaffold/
+      * local unless the caller opts into WSE Lite), so pin it off here
+@@ -251,6 +270,21 @@ std::unique_ptr<superScalar::SimSys> SuperScalarNpuCore::build_session(
+     if (!superScalar::BuildTimingSession(*sim, request, &error)) {
+         throw std::runtime_error("SuperScalarNpuCore: session initialization failed: " + error);
+     }
++    if (sim->swimLogger) {
++        if (const char* window = getenv("GFSIM_CORE_TRACE_WINDOW")) {
++            std::istringstream bounds(window);
++            uint64_t first, last; char separator;
++            if (!(bounds >> first >> separator >> last) || separator != ':' ||
++                first > last || !bounds.eof())
++                throw std::invalid_argument("trace window must be first:last core cycles");
++            sim->swimLogger->config.enableLimitOutput = true;
++            sim->swimLogger->config.cycleLowerThreshold = first;
++            sim->swimLogger->config.cycleUpperThreshold = last;
++        }
++    }
++    if (getenv("GFSIM_CORE_DEBUG")) {
++        sim->core->logger.level = superScalar::LoggerLevel::DEBUG;
++    }
+     /* The adapter has no command line, so the TimingSim diagnostics are opt-in
+      * through the environment. They are debug gates only: leaving them unset
+      * keeps the production path identical. */
+@@ -458,18 +492,20 @@ CORE_EVENT SuperScalarNpuCore::xfer() {
+     try {
+         session_->Xfer();
+         committed_cycle_ = session_->CommittedCycle();
++        if (getenv("GFSIM_CORE_TRACE_PREFIX")) sim_->PrintPipeView();
+         work_pending_ = false;
+         clear_error();
+         if (cfg_.max_cycles != 0 && committed_cycle_ >= cfg_.max_cycles) {
+             done_ = true;
+             last_event_ = make_event(CORE_EVENT::HALT, static_cast<uint32_t>(CORE_STOP_CODE::MAX_CYCLES));
+-        } else if (sim_->needTerminate()) {
++        } else if (sim_->needTerminate() && (!sim_->coreWrapper || sim_->coreWrapper->Idle())) {
+             done_ = true;
+             last_event_ = make_event(CORE_EVENT::HALT);
+         } else {
+             last_event_ = make_event(CORE_EVENT::CYCLE_DONE);
+         }
+         if (done_) {
++            if (getenv("GFSIM_CORE_TRACE_PREFIX")) sim_->DumpSwimLaneToJson();
+             report_retirement();
+             /* ReportStat runs ReportTopdown, whose closure ASSERTs can fire
+              * when the run stopped via a syscall/exit_group with
+diff --git a/common_inc/superscalarNpuSim/test_adapter_boot.cpp b/common_inc/superscalarNpuSim/test_adapter_boot.cpp
+index 657e895..9530720 100644
+--- a/common_inc/superscalarNpuSim/test_adapter_boot.cpp
++++ b/common_inc/superscalarNpuSim/test_adapter_boot.cpp
+@@ -4,7 +4,11 @@
+ #include "core/Core.h"
+ #include "infra/SimSys.h"
+ 
++#ifdef __APPLE__
++#include <sys_elf.h>
++#else
+ #include <elf.h>
++#endif
+ #include <algorithm>
+ #include <cstdlib>
+ #include <cstring>
+diff --git a/common_inc/superscalarNpuSim/test_pmu_concurrent.cpp b/common_inc/superscalarNpuSim/test_pmu_concurrent.cpp
+index 4ee6ab4..05c4494 100644
+--- a/common_inc/superscalarNpuSim/test_pmu_concurrent.cpp
++++ b/common_inc/superscalarNpuSim/test_pmu_concurrent.cpp
+@@ -15,7 +15,11 @@
+ #include "loopback_soc.h"
+ #include "test_checks.h"
+ 
++#ifdef __APPLE__
++#include <sys_elf.h>
++#else
+ #include <elf.h>
++#endif
+ #include <algorithm>
+ #include <atomic>
+ #include <chrono>
+diff --git a/common_inc/superscalarNpuSim/test_superscalar_npu_core_factory.cpp b/common_inc/superscalarNpuSim/test_superscalar_npu_core_factory.cpp
+index ce6e8dd..76864cf 100644
+--- a/common_inc/superscalarNpuSim/test_superscalar_npu_core_factory.cpp
++++ b/common_inc/superscalarNpuSim/test_superscalar_npu_core_factory.cpp
+@@ -2,7 +2,11 @@
+ #include "loopback_soc.h"
+ #include "test_checks.h"
+ 
++#ifdef __APPLE__
++#include <sys_elf.h>
++#else
+ #include <elf.h>
++#endif
+ #include <algorithm>
+ #include <cstdlib>
+ #include <cstring>
+diff --git a/common_inc/wrapper/core_wrapper.cpp b/common_inc/wrapper/core_wrapper.cpp
+index 50ec678..342f91e 100644
+--- a/common_inc/wrapper/core_wrapper.cpp
++++ b/common_inc/wrapper/core_wrapper.cpp
+@@ -112,6 +112,7 @@ void CoreWrapper::AcceptSocRsp() {
+             soc_recv_msg_t msg;
+             msg.type = type;
+             msg.port_id = port;
++            msg.src_id = coreId_;
+             msg.is_read = type == SOC_BUS_OP::RDAT;
+             msg.data = bytes;
+             msg.size = sizeof(bytes);
+@@ -140,11 +141,55 @@ void CoreWrapper::AcceptSocRsp() {
+     }
+ }
+ 
++bool CoreWrapper::RetireScalarStore(uint32_t thread, uint64_t pc, uint64_t address,
++                                   uint64_t data, uint32_t width) {
++    if (!width || width > 8) Fault("scalar store width outside 1..8");
++    auto found = scalarStores_.find(thread);
++    if (found != scalarStores_.end()) {
++        const auto& old = found->second;
++        if (old.pc != pc || old.address != address || old.data != data || old.width != width)
++            Fault("scalar store changed while awaiting WRSP");
++        if (old.ready) { scalarStores_.erase(found); return true; }
++    } else if (pending_.size() < kCapacity) {
++        ScalarStore store;
++        store.pc = pc; store.address = address; store.data = data; store.width = width;
++        Entry entry;
++        entry.scalar = true;
++        entry.txn = AllocateTxn();
++        entry.port = soc_.get_port_id(address);
++        if (entry.port >= 2) Fault("scalar store invalid port");
++        entry.request.vld = true;
++        entry.request.addr = address;
++        entry.request.size = width;
++        entry.request.is_store = true;
++        entry.request.tid = thread;
++        entry.request.lsuTypeId = superScalar::LSUType::SCALAR_LSU;
++        for (unsigned i = 0; i < width; ++i)
++            entry.request.data8b[i] = static_cast<uint8_t>(data >> (8*i));
++        entry.request.socAaccelptCycle = sim_->getCycles();
++        scalarStores_.emplace(thread, store);
++        pending_.push_back(entry);
++        ++counters_.accepted;
++        ++counters_.scalar_store_submitted;
++        Trace(entry.request, false);
++    }
++    ++counters_.scalar_store_external_wait;
++    return false;
++}
++
+ void CoreWrapper::MuxToCore() {
+     const auto done = [](const Entry& entry) { return entry.state == State::Complete; };
+     const auto entry = std::find_if(pending_.begin(), pending_.end(), done);
+     if (entry == pending_.end()) return;
+     MemReq& request = entry->request;
++    if (entry->scalar) {
++        scalarStores_.at(request.tid).ready = true;
++        Trace(request, true);
++        pending_.erase(entry);
++        ++counters_.retired;
++        ++counters_.scalar_store_completed;
++        return;
++    }
+     // SL2 waits for WRSP. The legacy scalar queue does not accept store replies.
+     const bool needsReply = !request.is_store || request.lsuTypeId == superScalar::LSUType::BRIDGE_TABLE;
+     auto& output = (*responses_)[entry->queue];
+@@ -161,6 +206,7 @@ void CoreWrapper::MuxToCore() {
+ 
+ uint64_t CoreWrapper::Outstanding() const {
+     uint64_t count = pending_.size();
++    for (const auto& store : scalarStores_) if (store.second.ready) ++count;
+     if (requests_) for (auto& queue : *requests_) count += queue.Size() + queue.SizeW();
+     if (responses_) for (auto& queue : *responses_) count += queue.Size() + queue.SizeW();
+     return count;
+@@ -204,5 +250,8 @@ void CoreWrapper::ReportStat() {
+     report->ReportVal("wrapper_core_rsp_full", counters_.wrapper_core_rsp_full);
+     report->ReportVal("wrapper_tx_not_ready", counters_.wrapper_tx_not_ready);
+     report->ReportVal("wrapper_faults", counters_.faults);
++    report->ReportVal("scalar_store_submitted", counters_.scalar_store_submitted);
++    report->ReportVal("scalar_store_completed", counters_.scalar_store_completed);
++    report->ReportVal("scalar_store_external_wait", counters_.scalar_store_external_wait);
+ }
+ } // namespace core_wrapper
+diff --git a/common_inc/wrapper/core_wrapper.h b/common_inc/wrapper/core_wrapper.h
+index 83ae804..7f42301 100644
+--- a/common_inc/wrapper/core_wrapper.h
++++ b/common_inc/wrapper/core_wrapper.h
+@@ -5,6 +5,7 @@
+ #include "infra/SimQueue.h"
+ 
+ #include <list>
++#include <map>
+ #include <vector>
+ 
+ namespace superScalar { struct CoreConfig; }
+@@ -26,6 +27,8 @@ public:
+         uint64_t wrapper_core_rsp_full = 0;
+         uint64_t wrapper_tx_not_ready = 0; // Port-cycles.
+         uint64_t faults = 0;
++        uint64_t scalar_store_submitted = 0, scalar_store_completed = 0;
++        uint64_t scalar_store_external_wait = 0;
+     };
+ 
+     CoreWrapper(superScalar::SimSys* sim, soc_intf& soc,
+@@ -37,6 +40,7 @@ public:
+     void Reset() override;
+     void ReportStat() override;
+     superScalar::SimSys* GetSim() override { return sim_; }
++    bool RetireScalarStore(uint32_t thread, uint64_t pc, uint64_t address, uint64_t data, uint32_t width);
+     bool Idle() const { return Outstanding() == 0; }
+     uint64_t Outstanding() const;
+     const Counters& Stats() const { return counters_; }
+@@ -52,12 +56,19 @@ private:
+         uint32_t txn = 0;
+         uint32_t port = 0;
+         State state = State::Request;
++        bool scalar = false;
+     };
+     superScalar::SimSys* sim_;
+     soc_intf& soc_;
+     uint32_t coreId_;
+     std::vector<MemQueue>* requests_ = nullptr;
+     std::vector<MemQueue>* responses_ = nullptr;
++    struct ScalarStore {
++        uint64_t pc = 0, address = 0, data = 0;
++        uint32_t width = 0;
++        bool ready = false;
++    };
++    std::map<uint32_t, ScalarStore> scalarStores_;
+     std::list<Entry> pending_;
+     size_t nextQueue_ = 0;
+     uint32_t nextTxn_ = 1;
+diff --git a/configs/core.toml b/configs/core.toml
+index 7aabcc8..3801730 100644
+--- a/configs/core.toml
++++ b/configs/core.toml
+@@ -7,6 +7,7 @@ threadCount = 1                 #Number of SMT threads (default 1 for single-thr
+ streamCount = 1                 #Number of independent program streams: 1 = one program (status quo, PeOf/StreamOf are the identity), 2 = dual stream, which needs threadCount = streamCount * 4 (tid 0-3 = stream 0, 4-7 = stream 1) and --elf2
+ stream2_load_bias = 0x50000000  #Dual stream only: byte bias added to the second image (--elf2) so the two programs' PC and address spaces cannot alias. Must sit above the first image's per-thread stack region and below the heap; measured second-image base is 0x50010000 (link base 0x10000 + this bias)
+ soc_enable = false              #true: WSE Lite (external soc_intf + local/remote SRAM); old CHI runtime is retired
++soc_private_external = false    #External SRAM address map: scalar private accesses use the timed TLSU shared port; no standalone L1D shadow/writeback
+ soc_default_latency = 30        #Fixed latency only: soc_enable=false and soc_random=false
+ soc_random = false              #Random latency only when soc_enable=false; ignored when soc_enable=true
+ wrapper_sram_bytes = 0x100000   #WSE Lite: local SRAM capacity metadata; external SoC owns storage
+diff --git a/emulator/MaskedComparison.cpp b/emulator/MaskedComparison.cpp
+index 380f4f4..f337f0d 100644
+--- a/emulator/MaskedComparison.cpp
++++ b/emulator/MaskedComparison.cpp
+@@ -312,7 +312,7 @@ bool PrepareMaskedComparison(TileReg &tileReg,
+     const bool hasOperationGprMask = !compare && !request.predicateWords.empty();
+     const bool hasGprCarrier = gprResult || hasOperationGprMask;
+     if (hasGprCarrier) {
+-        size_t cellRows = 0u, cellColumns = 0u;
++        uint64_t cellRows = 0u, cellColumns = 0u;
+         if (!CubeCellGeometry(layout, request.operationType, cellRows,
+                               cellColumns) || rows > cellRows ||
+             columns > cellColumns) return false;
+@@ -320,7 +320,7 @@ bool PrepareMaskedComparison(TileReg &tileReg,
+     size_t gprFieldBase = 0u;
+     size_t gprFieldCount = columns;
+     if (gprResult && ElementBitsOf(request.operationType) == 8u) {
+-        size_t cellRows = 0u, cellColumns = 0u;
++        uint64_t cellRows = 0u, cellColumns = 0u;
+         if (!CubeCellGeometry(layout, request.operationType, cellRows,
+                               cellColumns) || (cellColumns % 2u) != 0u)
+             return false;
+diff --git a/emulator/MaskedRearrangement.cpp b/emulator/MaskedRearrangement.cpp
+index 1aebd5b..3d6f8af 100644
+--- a/emulator/MaskedRearrangement.cpp
++++ b/emulator/MaskedRearrangement.cpp
+@@ -659,7 +659,7 @@ bool StageTCI(TileReg &tileReg, const MaskedRearrangementRequest &request,
+     const TileLayout layout = request.executionMask->Layout();
+     const size_t rows = request.validRows;
+     const size_t columns = request.validColumns;
+-    size_t cellGeometryRows = 0u, cellColumns = 0u;
++    uint64_t cellGeometryRows = 0u, cellColumns = 0u;
+     if (!IsCube(layout) || rows == 0u || columns == 0u ||
+         (layout == TileLayout::CUBE_M16 && rows > 16u) ||
+         !CubeCellGeometry(layout, request.operationType,
+diff --git a/emulator/engine/cube/SharedMatrixOperands.cpp b/emulator/engine/cube/SharedMatrixOperands.cpp
+index e323b00..e6a6db4 100644
+--- a/emulator/engine/cube/SharedMatrixOperands.cpp
++++ b/emulator/engine/cube/SharedMatrixOperands.cpp
+@@ -176,7 +176,7 @@ bool SoftCore::ExecuteSharedMatrixParticipant(
+     const uint64_t participantThread = request->threadId;
+     const size_t localRows = !gfrunning ? shape.rowsPerPe :
+         participant * shape.rowsPerPe >= shape.groupM ? 0u :
+-        std::min(shape.rowsPerPe, shape.groupM - participant * shape.rowsPerPe);
++        std::min<uint64_t>(shape.rowsPerPe, shape.groupM - participant * shape.rowsPerPe);
+     if (localRows == 0u) return true;
+     const auto views = ResolveSharedMatrixSubviews(block, request, operation);
+     const auto right = LoadSharedMatrixRight(block, operation, shape, views, participantThread);

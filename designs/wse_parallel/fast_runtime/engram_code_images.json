@@ -1,0 +1,23 @@
+{
+  "schema_version": "wse-engram-code-images-1",
+  "catalog_portfolio_sha256": "ae35d722aacb5ab70beb3ba8cf0ac4500c8d1edbe9b385239e45f63965ad56eb",
+  "context_model": "ssm-engram-continuous-band-k6144-n32-v1",
+  "images": {
+    "5": {
+      "elf_sha256": "097cfd6213609428ad2eeb5e7e1dcbc0cef20bfc4c7da6f834b5deeb74b62432",
+      "source_sha256": "1f93c2ded735469d86fc5fe87f1b7c519faa3650e2318176e58e29ee5c89fb61",
+      "text_bytes": 2247344,
+      "native_manifest_sha256": "f849940476b3e52bfe936a5149bdb13e6ca3667d6516f9aa63346ef524a992dd",
+      "program_id": "93adb68503e9b7bf59f8",
+      "composite_id": "c44e986547b6cbea36a4"
+    },
+    "6": {
+      "elf_sha256": "8f036a54014aa117fe1164f4b908cc28a0a402ff141dc9948dbff3f6c0b3eedc",
+      "source_sha256": "1f93c2ded735469d86fc5fe87f1b7c519faa3650e2318176e58e29ee5c89fb61",
+      "text_bytes": 2247344,
+      "native_manifest_sha256": "ad60d19b0f323a6cf774666d509b3dae9d3778feb81b87216cb9f70e444fe2c0",
+      "program_id": "0f1179d7f49a57d3253d",
+      "composite_id": "e8c2588ffc99b2253f9b"
+    }
+  }
+}

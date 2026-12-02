@@ -1,0 +1,51 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:pycircuit:wse-parallel:workload-diagnostic:2",
+  "title": "Executed PyPTO diagnostic workload, EP8 with optional TP2",
+  "type": "object",
+  "required": ["schema_version", "launch_abi", "precision_mode", "tensors", "operations"],
+  "properties": {
+    "schema_version": {"enum": ["wse-layer-ep8-diagnostic-2", "wse-layer-ep8-tp-diagnostic-2"]},
+    "launch_abi": {"const": "sys-wdat-wrsp-gate-1"},
+    "precision_mode": {"enum": ["declared_fp32_diagnostic", "declared_mixed_diagnostic"]},
+    "tensors": {"type": "array", "items": {"$ref": "#/$defs/tensor"}},
+    "operations": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/operation"}}
+  },
+  "$defs": {
+    "segment": {
+      "type": "object",
+      "required": ["address", "bytes", "tier", "router", "owner_card", "die", "core"],
+      "properties": {
+        "address": {"type": "integer", "minimum": 0},
+        "bytes": {"type": "integer", "minimum": 1},
+        "tier": {"enum": ["sram", "hbm"]},
+        "router": {"type": "integer", "minimum": 0, "maximum": 1279},
+        "owner_card": {"type": "integer", "minimum": 0, "maximum": 7},
+        "die": {"type": "integer", "minimum": 0, "maximum": 3},
+        "core": {"type": ["integer", "null"], "minimum": 0, "maximum": 33}
+      }
+    },
+    "tensor": {
+      "type": "object",
+      "required": ["tensor_id", "address", "shape", "dtype", "bytes", "storage", "origin_storage", "placement_segments"],
+      "properties": {
+        "tensor_id": {"type": "string", "minLength": 1},
+        "address": {"type": ["integer", "null"], "minimum": 0},
+        "bytes": {"type": "integer", "minimum": 0},
+        "placement_segments": {"type": "array", "items": {"$ref": "#/$defs/segment"}}
+      }
+    },
+    "operation": {
+      "type": "object",
+      "required": ["op_id", "op_index", "pypto_op", "inputs", "output", "dependencies", "owner_card", "pc_begin", "pc_end"],
+      "properties": {
+        "op_id": {"type": "string", "pattern": "^kernel:[0-9]+$"},
+        "op_index": {"type": "integer", "minimum": 1},
+        "dependencies": {"type": "array", "uniqueItems": true, "items": {"type": "string"}},
+        "control_dependencies": {"type": "array", "uniqueItems": true, "items": {"type": "string"}},
+        "owner_card": {"type": "integer", "minimum": 0, "maximum": 7},
+        "core_instance": {"type": "integer", "minimum": 0, "maximum": 15}
+      }
+    }
+  }
+}
