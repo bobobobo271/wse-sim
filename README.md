@@ -87,3 +87,17 @@ PYTHONPATH=designs/wse_parallel "$D/venv/bin/python" designs/wse_parallel/tests/
 这些检查分别验证摘要流式采集等价性、有限状态存储及完成后可见性；不代替完整 decode 和原生核精度测试。
 
 保留 pyCircuit 的 BSD-3-Clause 许可及上游归属。外部依赖遵守各自许可证。
+
+## 64 卡 WSE-lite / 950DT 比较分支
+
+`wse-sim_vs_950DT` 新增独立的分析级入口 `tools/run_comparison.py`，覆盖固定
+nextn=3 的 draft + target verification，并输出原生分层 Perfetto。
+本轮采用白皮书峰值、显式效率假设和资源预约；与上面的八卡 SSM 校准结果分开报告。
+
+- [比较入口与复现说明](designs/wse_parallel/comparison/README.zh.md)
+- [参数、放置和建模边界](designs/wse_parallel/comparison/assumptions.zh.md)
+- 运行产物目录：`outputs/comparison/`，不纳入 Git。
+
+固定 EP64、8台×8卡mesh及服务器路由器互联的六点入口见
+[`designs/wse_parallel/fixed_ep64/README.md`](designs/wse_parallel/fixed_ep64/README.md)。
+该入口使用用户指定10 TB/s跨Die链路，并引用Atlas650E每卡单向400 Gbit/s作为服务器间NIC速率；不执行部署搜索。

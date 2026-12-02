@@ -1,0 +1,30 @@
+{
+  "deepinfer_commit": "700814822b63fd04b73146b7deb346380cd90351",
+  "files_sha256": {
+    "README.md": "3108aa9f990376a6b75d6635851c8ee9c0b24756b4873c58de12daaba57b368a",
+    "examples/README.md": "605fd6b5fa4fa5c99f9a088cfc9a6979bef9cb23edd3778bc23a917912f5f9cb",
+    "examples/benchmark.py": "8c6715e6a45bc9474dd9687e2079b5b9cf81eb59a4d3a9abb29df901f66360cc",
+    "examples/sweep/run_sweep.sh": "e9e2b22ac1f488acbb6c08354acc2c31960cafb53372c99aabbc2264c30ed800",
+    "examples/sweep/plot_pareto.py": "c2baaa408c7a8782bad16ea7dbd2d762f9f320cd722afc78b3668306e9a04e61",
+    "doc/images/decode_pareto_ascend.png": "844d41b60f75b214ba53ed579afbb06baf68ec30d4d8b2e14534ef0ec9049970",
+    "deepinfer/model_executor/models/mtp/dflash.py": "7d97d4ff6d80fa540d8eb4be902bed358427e15b2606a43b3973e9db458c5894",
+    "deepinfer/worker/cache_engine.py": "479e19368b88360d6680f75de02eb01c474b9555d0669e10b1824ae359d47410"
+  },
+  "model_revision": "08c8657f02291e11b6f6b63e0e16014f8e748518",
+  "nextn": 3,
+  "target_query_positions": 4,
+  "draft_layers": 3,
+  "draft_query_positions": 3,
+  "acceptance": 0.75,
+  "tau": 3.25,
+  "context_len": 131072,
+  "shared_prefix_len": 126976,
+  "private_suffix_len": 4096,
+  "reference_backbone_redundant_experts": 64,
+  "reference_draft_redundant_experts": 64,
+  "reference_cp": 1,
+  "reference_ep": 64,
+  "reference_attention_dp": 64,
+  "reference_points": "digitized official PNG, not raw benchmark logs",
+  "numeric_validation": false
+}

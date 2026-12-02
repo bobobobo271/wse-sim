@@ -15,3 +15,5 @@ docs/gates/logs/
 *.dylib
 .env
 .env.*
+
+.references/

@@ -1,0 +1,118 @@
+{
+  "source": {
+    "deepinfer_commit": "700814822b63fd04b73146b7deb346380cd90351",
+    "files_sha256": {
+      "README.md": "3108aa9f990376a6b75d6635851c8ee9c0b24756b4873c58de12daaba57b368a",
+      "examples/README.md": "605fd6b5fa4fa5c99f9a088cfc9a6979bef9cb23edd3778bc23a917912f5f9cb",
+      "examples/benchmark.py": "8c6715e6a45bc9474dd9687e2079b5b9cf81eb59a4d3a9abb29df901f66360cc",
+      "examples/sweep/run_sweep.sh": "e9e2b22ac1f488acbb6c08354acc2c31960cafb53372c99aabbc2264c30ed800",
+      "examples/sweep/plot_pareto.py": "c2baaa408c7a8782bad16ea7dbd2d762f9f320cd722afc78b3668306e9a04e61",
+      "doc/images/decode_pareto_ascend.png": "844d41b60f75b214ba53ed579afbb06baf68ec30d4d8b2e14534ef0ec9049970",
+      "deepinfer/model_executor/models/mtp/dflash.py": "7d97d4ff6d80fa540d8eb4be902bed358427e15b2606a43b3973e9db458c5894",
+      "deepinfer/worker/cache_engine.py": "479e19368b88360d6680f75de02eb01c474b9555d0669e10b1824ae359d47410"
+    },
+    "model_revision": "08c8657f02291e11b6f6b63e0e16014f8e748518",
+    "nextn": 3,
+    "target_query_positions": 4,
+    "draft_layers": 3,
+    "draft_query_positions": 3,
+    "acceptance": 0.75,
+    "tau": 3.25,
+    "context_len": 131072,
+    "shared_prefix_len": 126976,
+    "private_suffix_len": 4096,
+    "reference_backbone_redundant_experts": 64,
+    "reference_draft_redundant_experts": 64,
+    "reference_cp": 1,
+    "reference_ep": 64,
+    "reference_attention_dp": 64,
+    "reference_points": "digitized official PNG, not raw benchmark logs",
+    "numeric_validation": false
+  },
+  "pixel_axes": {
+    "x0": 145,
+    "x350": 1258,
+    "y0": 781,
+    "y10000": 246
+  },
+  "points": [
+    {
+      "b_per_dp": 8,
+      "batch_total": 512,
+      "tokens_per_s_per_user": 332.07547169811323,
+      "tokens_per_s_per_card": 2654.2056074766356,
+      "pixel": [
+        1201,
+        639
+      ],
+      "x_error_bound": 0.6289308176100629,
+      "y_error_bound": 37.38317757009346,
+      "y_over_x_crosscheck": 7.992778249787595
+    },
+    {
+      "b_per_dp": 16,
+      "batch_total": 1024,
+      "tokens_per_s_per_user": 295.2830188679245,
+      "tokens_per_s_per_card": 4728.971962616823,
+      "pixel": [
+        1084,
+        528
+      ],
+      "x_error_bound": 0.6289308176100629,
+      "y_error_bound": 37.38317757009346,
+      "y_over_x_crosscheck": 16.015048819085727
+    },
+    {
+      "b_per_dp": 32,
+      "batch_total": 2048,
+      "tokens_per_s_per_user": 212.8930817610063,
+      "tokens_per_s_per_card": 6785.046728971963,
+      "pixel": [
+        822,
+        418
+      ],
+      "x_error_bound": 0.6289308176100629,
+      "y_error_bound": 37.38317757009346,
+      "y_over_x_crosscheck": 31.870677397534475
+    },
+    {
+      "b_per_dp": 64,
+      "batch_total": 4096,
+      "tokens_per_s_per_user": 131.1320754716981,
+      "tokens_per_s_per_card": 8373.831775700935,
+      "pixel": [
+        562,
+        333
+      ],
+      "x_error_bound": 0.6289308176100629,
+      "y_error_bound": 37.38317757009346,
+      "y_over_x_crosscheck": 63.857997713978364
+    },
+    {
+      "b_per_dp": 128,
+      "batch_total": 8192,
+      "tokens_per_s_per_user": 71.38364779874213,
+      "tokens_per_s_per_card": 9121.495327102804,
+      "pixel": [
+        372,
+        293
+      ],
+      "x_error_bound": 0.6289308176100629,
+      "y_error_bound": 37.38317757009346,
+      "y_over_x_crosscheck": 127.7813001770349
+    },
+    {
+      "b_per_dp": 256,
+      "batch_total": 16384,
+      "tokens_per_s_per_user": 38.9937106918239,
+      "tokens_per_s_per_card": 9925.233644859813,
+      "pixel": [
+        269,
+        250
+      ],
+      "x_error_bound": 0.6289308176100629,
+      "y_error_bound": 37.38317757009346,
+      "y_over_x_crosscheck": 254.53421766656615
+    }
+  ]
+}

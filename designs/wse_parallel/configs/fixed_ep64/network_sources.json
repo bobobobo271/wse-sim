@@ -1,0 +1,33 @@
+{
+  "retrieved_date": "2026-12-02",
+  "url": "https://www.hiascend.com/en-sg/hardware/ai-server?tag=800A2",
+  "title": "Huawei Atlas 650E Server Specifications",
+  "product": "8 x Ascend 950DT",
+  "source_text": "UBoE: Directly routed from NPUs, 400 Gbps per NPU (unidirectional)",
+  "documented_card_egress_Bps": 50000000000,
+  "derived_eight_card_server_egress_Bps": 400000000000,
+  "reference_scope": "Published eight-card product; not a verification of DeepInfer PC16 UBL128 deployment wiring",
+  "user_supplied": {
+    "cards": 64,
+    "cards_per_server": 8,
+    "server_mesh": true,
+    "interdie_Bps": 10000000000000
+  },
+  "assumed": {
+    "interdie_direction_scope": "10 TB/s per directed adjacent-die link; four-die line wiring retained",
+    "within_server_mesh": "seven direct links per card, splitting existing WSE 1.792 TB/s directional card budget equally",
+    "server_to_router": "two 200 GB/s directional uplinks per server; total 400 GB/s",
+    "switching": "two nonblocking eight-server routers, each 1.6 TB/s directional aggregate, limited by physical ingress/egress ports",
+    "routing": "router=(source_server+destination_server)%2; no adaptive routing",
+    "router_link_flight_ns": 500,
+    "credits": "4096 flits per external router port; 16384 per interdie link; each modeled wire flit 64 B",
+    "port_independence": "mesh and UBoE NIC budgets are separate; not a claim about WSE silicon IO packaging"
+  },
+  "frame_scope": "Existing WSE 52 B payload / 64 B wire accounting retained. UBoE packet headers are not independently calibrated.",
+  "additional_primary_evidence": {
+    "url": "https://www.hiascend.com/hardware/cluster?tag=950",
+    "title": "Atlas 950 SuperPoD liquid-cooled supernode",
+    "documented_rack_total": "64 x 1.68 TB/s bidirectional",
+    "scope": "Total UB interconnect includes port budgets; does not separately specify uplink bandwidth for an eight-card full-mesh server. Not used as a per-NIC rate."
+  }
+}
