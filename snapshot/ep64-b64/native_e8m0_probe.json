@@ -1,0 +1,1499 @@
+{
+  "all_e8m0_codes_exact_sha256": "d07b638c44ace2df603223f0ef62d3250a8bf226748292df78ebe380930a99fb",
+  "ssm_revision": "e3e9511f3f875a55af245ca791b9a2be5a93d0c6",
+  "gfsim_sha256": "02a9107109ae57398e15319d92da1749a840383cb960cb331eed1052e12fd2da",
+  "tile_elements": 1024,
+  "scale_block_elements": 32,
+  "gfrun_sha256": "4fc5bb451e0b8387862796d498659abcf7086f197515ce6dcf9ffa6f1d2f91c6",
+  "tile_shape": [
+    32,
+    32
+  ],
+  "weights_and_scales_prepacked": true,
+  "cases": {
+    "fp4_1pe": {
+      "retired_vector_blocks": 64,
+      "max_chain_cycles": 140,
+      "chain_samples": [
+        {
+          "cycles": 140,
+          "stage_cycles": [
+            12,
+            44,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 140,
+          "stage_cycles": [
+            12,
+            44,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 140,
+          "stage_cycles": [
+            12,
+            44,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 140,
+          "stage_cycles": [
+            12,
+            44,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 140,
+          "stage_cycles": [
+            12,
+            44,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 140,
+          "stage_cycles": [
+            12,
+            44,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 140,
+          "stage_cycles": [
+            12,
+            44,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 140,
+          "stage_cycles": [
+            12,
+            44,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 140,
+          "stage_cycles": [
+            12,
+            44,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 140,
+          "stage_cycles": [
+            12,
+            44,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 140,
+          "stage_cycles": [
+            12,
+            44,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 140,
+          "stage_cycles": [
+            12,
+            44,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 140,
+          "stage_cycles": [
+            12,
+            44,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 140,
+          "stage_cycles": [
+            12,
+            44,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 140,
+          "stage_cycles": [
+            12,
+            44,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 140,
+          "stage_cycles": [
+            12,
+            44,
+            49,
+            45
+          ]
+        }
+      ],
+      "elf_sha256": "102b2833d936d15785e7768aa02b97fa6ce323fb600400ce6bfe812d31986b4f",
+      "trace_sha256": "19e4f817eed8348222eb3105887ef9d4a1457ed73ac64a264eeff21f0f346845",
+      "functional_single_pe_exact": true,
+      "timing_outputs_exact": 1,
+      "output_sha256": "3f8e2663cb8f448005346709621ecd9a224872cd092cc8dd40e2c3879a8eaa2e"
+    },
+    "fp4_4pe": {
+      "retired_vector_blocks": 256,
+      "max_chain_cycles": 147,
+      "chain_samples": [
+        {
+          "cycles": 145,
+          "stage_cycles": [
+            12,
+            44,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 142,
+          "stage_cycles": [
+            12,
+            44,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 142,
+          "stage_cycles": [
+            12,
+            44,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 142,
+          "stage_cycles": [
+            12,
+            44,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 142,
+          "stage_cycles": [
+            12,
+            44,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 142,
+          "stage_cycles": [
+            12,
+            44,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 142,
+          "stage_cycles": [
+            12,
+            44,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 142,
+          "stage_cycles": [
+            12,
+            44,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 142,
+          "stage_cycles": [
+            12,
+            44,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 142,
+          "stage_cycles": [
+            12,
+            44,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 142,
+          "stage_cycles": [
+            12,
+            44,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 142,
+          "stage_cycles": [
+            12,
+            44,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 142,
+          "stage_cycles": [
+            12,
+            44,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 142,
+          "stage_cycles": [
+            12,
+            44,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 142,
+          "stage_cycles": [
+            12,
+            44,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 142,
+          "stage_cycles": [
+            12,
+            44,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 147,
+          "stage_cycles": [
+            12,
+            44,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 142,
+          "stage_cycles": [
+            12,
+            44,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 142,
+          "stage_cycles": [
+            12,
+            44,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 142,
+          "stage_cycles": [
+            12,
+            44,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 142,
+          "stage_cycles": [
+            12,
+            44,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 142,
+          "stage_cycles": [
+            12,
+            44,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 142,
+          "stage_cycles": [
+            12,
+            44,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 142,
+          "stage_cycles": [
+            12,
+            44,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 142,
+          "stage_cycles": [
+            12,
+            44,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 142,
+          "stage_cycles": [
+            12,
+            44,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 142,
+          "stage_cycles": [
+            12,
+            44,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 142,
+          "stage_cycles": [
+            12,
+            44,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 142,
+          "stage_cycles": [
+            12,
+            44,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 142,
+          "stage_cycles": [
+            12,
+            44,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 142,
+          "stage_cycles": [
+            12,
+            44,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 142,
+          "stage_cycles": [
+            12,
+            44,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 143,
+          "stage_cycles": [
+            12,
+            44,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 144,
+          "stage_cycles": [
+            12,
+            44,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 144,
+          "stage_cycles": [
+            12,
+            44,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 144,
+          "stage_cycles": [
+            12,
+            44,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 144,
+          "stage_cycles": [
+            12,
+            44,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 144,
+          "stage_cycles": [
+            12,
+            44,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 144,
+          "stage_cycles": [
+            12,
+            44,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 144,
+          "stage_cycles": [
+            12,
+            44,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 144,
+          "stage_cycles": [
+            12,
+            44,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 144,
+          "stage_cycles": [
+            12,
+            44,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 144,
+          "stage_cycles": [
+            12,
+            44,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 144,
+          "stage_cycles": [
+            12,
+            44,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 144,
+          "stage_cycles": [
+            12,
+            44,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 144,
+          "stage_cycles": [
+            12,
+            44,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 144,
+          "stage_cycles": [
+            12,
+            44,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 144,
+          "stage_cycles": [
+            12,
+            44,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 141,
+          "stage_cycles": [
+            12,
+            44,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 142,
+          "stage_cycles": [
+            12,
+            44,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 142,
+          "stage_cycles": [
+            12,
+            44,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 142,
+          "stage_cycles": [
+            12,
+            44,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 142,
+          "stage_cycles": [
+            12,
+            44,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 142,
+          "stage_cycles": [
+            12,
+            44,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 142,
+          "stage_cycles": [
+            12,
+            44,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 142,
+          "stage_cycles": [
+            12,
+            44,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 142,
+          "stage_cycles": [
+            12,
+            44,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 142,
+          "stage_cycles": [
+            12,
+            44,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 142,
+          "stage_cycles": [
+            12,
+            44,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 142,
+          "stage_cycles": [
+            12,
+            44,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 142,
+          "stage_cycles": [
+            12,
+            44,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 142,
+          "stage_cycles": [
+            12,
+            44,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 142,
+          "stage_cycles": [
+            12,
+            44,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 142,
+          "stage_cycles": [
+            12,
+            44,
+            49,
+            45
+          ]
+        }
+      ],
+      "elf_sha256": "9a72345a167e61d2d32b178aca132ed80525e3f870c8585d5a8d28fd8deed1d6",
+      "trace_sha256": "4e052dbfe6d2a0f724c485ecece9e636535699067079550cf1705b6eee9c6102",
+      "functional_single_pe_exact": false,
+      "timing_outputs_exact": 4,
+      "output_sha256": "5e65a172cb86b68c573dbbf0d1b585fdfc56ae410975d12b0331d150ecfa813d"
+    },
+    "fp8_1pe": {
+      "retired_vector_blocks": 64,
+      "max_chain_cycles": 139,
+      "chain_samples": [
+        {
+          "cycles": 139,
+          "stage_cycles": [
+            12,
+            43,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 139,
+          "stage_cycles": [
+            12,
+            43,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 139,
+          "stage_cycles": [
+            12,
+            43,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 139,
+          "stage_cycles": [
+            12,
+            43,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 139,
+          "stage_cycles": [
+            12,
+            43,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 139,
+          "stage_cycles": [
+            12,
+            43,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 139,
+          "stage_cycles": [
+            12,
+            43,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 139,
+          "stage_cycles": [
+            12,
+            43,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 139,
+          "stage_cycles": [
+            12,
+            43,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 139,
+          "stage_cycles": [
+            12,
+            43,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 139,
+          "stage_cycles": [
+            12,
+            43,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 139,
+          "stage_cycles": [
+            12,
+            43,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 139,
+          "stage_cycles": [
+            12,
+            43,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 139,
+          "stage_cycles": [
+            12,
+            43,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 139,
+          "stage_cycles": [
+            12,
+            43,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 139,
+          "stage_cycles": [
+            12,
+            43,
+            49,
+            45
+          ]
+        }
+      ],
+      "elf_sha256": "5192b4c3100ce84c635bb7dae3e4c98b6395bf661d46e2553e8561810b16051c",
+      "trace_sha256": "84c7d1546e2d57446d76a04fc1121986edcd75d5bdaef233e86a5c01743dffbe",
+      "functional_single_pe_exact": true,
+      "timing_outputs_exact": 1,
+      "output_sha256": "5299e9206c354c1d428e15dbf799d0af69aedeca4771ac573ca5dfd90b476d93"
+    },
+    "fp8_4pe": {
+      "retired_vector_blocks": 256,
+      "max_chain_cycles": 146,
+      "chain_samples": [
+        {
+          "cycles": 144,
+          "stage_cycles": [
+            12,
+            43,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 141,
+          "stage_cycles": [
+            12,
+            43,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 141,
+          "stage_cycles": [
+            12,
+            43,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 141,
+          "stage_cycles": [
+            12,
+            43,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 141,
+          "stage_cycles": [
+            12,
+            43,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 141,
+          "stage_cycles": [
+            12,
+            43,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 141,
+          "stage_cycles": [
+            12,
+            43,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 141,
+          "stage_cycles": [
+            12,
+            43,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 141,
+          "stage_cycles": [
+            12,
+            43,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 141,
+          "stage_cycles": [
+            12,
+            43,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 141,
+          "stage_cycles": [
+            12,
+            43,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 141,
+          "stage_cycles": [
+            12,
+            43,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 141,
+          "stage_cycles": [
+            12,
+            43,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 141,
+          "stage_cycles": [
+            12,
+            43,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 141,
+          "stage_cycles": [
+            12,
+            43,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 141,
+          "stage_cycles": [
+            12,
+            43,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 146,
+          "stage_cycles": [
+            12,
+            43,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 141,
+          "stage_cycles": [
+            12,
+            43,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 141,
+          "stage_cycles": [
+            12,
+            43,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 141,
+          "stage_cycles": [
+            12,
+            43,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 141,
+          "stage_cycles": [
+            12,
+            43,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 141,
+          "stage_cycles": [
+            12,
+            43,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 141,
+          "stage_cycles": [
+            12,
+            43,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 141,
+          "stage_cycles": [
+            12,
+            43,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 141,
+          "stage_cycles": [
+            12,
+            43,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 141,
+          "stage_cycles": [
+            12,
+            43,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 141,
+          "stage_cycles": [
+            12,
+            43,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 141,
+          "stage_cycles": [
+            12,
+            43,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 141,
+          "stage_cycles": [
+            12,
+            43,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 141,
+          "stage_cycles": [
+            12,
+            43,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 141,
+          "stage_cycles": [
+            12,
+            43,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 141,
+          "stage_cycles": [
+            12,
+            43,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 142,
+          "stage_cycles": [
+            12,
+            43,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 143,
+          "stage_cycles": [
+            12,
+            43,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 143,
+          "stage_cycles": [
+            12,
+            43,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 143,
+          "stage_cycles": [
+            12,
+            43,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 143,
+          "stage_cycles": [
+            12,
+            43,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 143,
+          "stage_cycles": [
+            12,
+            43,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 143,
+          "stage_cycles": [
+            12,
+            43,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 143,
+          "stage_cycles": [
+            12,
+            43,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 143,
+          "stage_cycles": [
+            12,
+            43,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 143,
+          "stage_cycles": [
+            12,
+            43,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 143,
+          "stage_cycles": [
+            12,
+            43,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 143,
+          "stage_cycles": [
+            12,
+            43,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 143,
+          "stage_cycles": [
+            12,
+            43,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 143,
+          "stage_cycles": [
+            12,
+            43,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 143,
+          "stage_cycles": [
+            12,
+            43,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 143,
+          "stage_cycles": [
+            12,
+            43,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 140,
+          "stage_cycles": [
+            12,
+            43,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 141,
+          "stage_cycles": [
+            12,
+            43,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 141,
+          "stage_cycles": [
+            12,
+            43,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 141,
+          "stage_cycles": [
+            12,
+            43,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 141,
+          "stage_cycles": [
+            12,
+            43,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 141,
+          "stage_cycles": [
+            12,
+            43,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 141,
+          "stage_cycles": [
+            12,
+            43,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 141,
+          "stage_cycles": [
+            12,
+            43,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 141,
+          "stage_cycles": [
+            12,
+            43,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 141,
+          "stage_cycles": [
+            12,
+            43,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 141,
+          "stage_cycles": [
+            12,
+            43,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 141,
+          "stage_cycles": [
+            12,
+            43,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 141,
+          "stage_cycles": [
+            12,
+            43,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 141,
+          "stage_cycles": [
+            12,
+            43,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 141,
+          "stage_cycles": [
+            12,
+            43,
+            49,
+            45
+          ]
+        },
+        {
+          "cycles": 141,
+          "stage_cycles": [
+            12,
+            43,
+            49,
+            45
+          ]
+        }
+      ],
+      "elf_sha256": "07e8fac9e13bc0e551d2982b017b075ea851203718c8e94e2fa52c65f4073ac2",
+      "trace_sha256": "f51aae2666cebd321031b76be6f334c2e8270e5d6a0a0524b997dba9c3720fb6",
+      "functional_single_pe_exact": false,
+      "timing_outputs_exact": 4,
+      "output_sha256": "2f8660b1c1153da0064ac93ab82079d87c8ccca4b5a452f7799afb0ed0ffdd12"
+    }
+  }
+}

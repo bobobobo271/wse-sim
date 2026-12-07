@@ -30,13 +30,22 @@ def bank_layout(reserved_bytes):
             'scope':'per physical card/group/core; reused across target/draft/layers'}
 
 
-def pack_arrivals(buckets, tile_rows=32):
-    """Fixed owner order matching contiguous HBM spool placement. Owners occupy one
-    contiguous output row range, even when that range straddles M32 tiles.
-    Each tuple is (owner, count, arrival Done); no row becomes visible early.
+def pack_arrivals(buckets, tile_rows=32, *, physical_offsets=None, append_claims=None):
+    """Pack arrival dependencies and record each owner's output rows.
+
+    Physical offsets opt into arrival order and retain exact input HBM ranges.
+    Otherwise input and output both use owner-major order.
     """
     jobs=[];owners={};total=0
-    for owner,count,arrival in sorted(buckets,key=lambda x:x[0]):
+    if append_claims is not None:
+        if physical_offsets is not None:
+            raise ValueError('choose a single expert inbox layout')
+        order = lambda x: (append_claims[x[0]].end, x[0])
+    elif physical_offsets is not None:
+        order = lambda x: (x[2].end, x[0])
+    else:
+        order = lambda x: x[0]
+    for owner,count,arrival in sorted(buckets,key=order):
         if count<=0:continue
         if owner in owners:raise ValueError('duplicate owner bucket for physical expert')
         begin=total;remaining=count;indices=[]
@@ -46,6 +55,30 @@ def pack_arrivals(buckets, tile_rows=32):
             take=min(remaining,tile_rows-offset);job=jobs[tile]
             if arrival not in job['deps']:job['deps'].append(arrival)
             job['segments'].append((owner,count-remaining,offset,take))
+            if physical_offsets is not None:
+                row = physical_offsets[owner] + count-remaining
+                ranges = job.setdefault('physical_input_ranges', [])
+                if ranges and ranges[-1][0] + ranges[-1][1] == row:
+                    start,size = ranges[-1]
+                    ranges[-1] = start,size+take
+                else:
+                    ranges.append((row,take))
             job['rows']+=take;indices.append(tile);remaining-=take;total+=take
         owners[owner]={'row_offset':begin,'rows':count,'tiles':indices}
     return jobs,owners
+
+
+def route_ready_groups(responses, shared, token_count, tile_rows):
+    """Each response publishes a complete bucket and identifies its consumers.
+
+    The mask is indexed by owner-local token block. Any block touched by a
+    bucket waits for that bucket. Unrelated blocks can consume earlier buckets.
+    """
+    groups = [[shared] for _ in range((token_count+tile_rows-1)//tile_rows)]
+    for mask, done in responses:
+        assert 0 < mask < (1 << len(groups))
+        while mask:
+            bit = mask & -mask
+            groups[bit.bit_length()-1].append(done)
+            mask ^= bit
+    return sorted(enumerate(groups), key=lambda item: (max(d.end for d in item[1]), item[0]))

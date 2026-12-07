@@ -56,6 +56,19 @@ class Pipeline(unittest.TestCase):
 if __name__=='__main__':unittest.main()
 
 class Streaming(unittest.TestCase):
+    def test_combine_groups_wait_for_their_own_buckets(self):
+        from .pipeline import route_ready_groups
+
+        # Five tokens across three blocks, with a shared early bucket and a
+        # late bucket for the middle block only. The last block has one row.
+        shared=Done(0,5)
+        early=Done(1,11)
+        late=Done(2,70)
+        tail=Done(3,23)
+        self.assertEqual(route_ready_groups(
+            [(0b011,early),(0b010,late),(0b100,tail)],shared,5,2),
+            [(0,[shared,early]),(2,[shared,tail]),(1,[shared,early,late])])
+
     def test_fixed_owner_rows_outputs_and_no_early_visibility(self):
         import numpy as np
         from .pipeline import pack_arrivals
@@ -77,6 +90,50 @@ class Streaming(unittest.TestCase):
             ready=max(jobs[i]['deps'][0].end for i in rows['tiles'])
             self.assertGreaterEqual(ready,0)
         self.assertEqual(owners[0]['row_offset'],0);self.assertEqual(owners[2]['row_offset'],35)
+    def test_arrival_tiles_read_physical_rows_and_keep_each_owner_output_contiguous(self):
+        import numpy as np
+        from .pipeline import pack_arrivals
+
+        offsets = {0:0, 1:18, 2:63, 3:68}
+        buckets = [(2,5,Done(0,40)),(1,45,Done(1,10)),(0,18,Done(2,20)),(3,6,Done(3,10))]
+        jobs,owners = pack_arrivals(buckets,physical_offsets=offsets)
+        expected_order = [1,3,0,2]
+        self.assertEqual(list(owners),expected_order)
+        self.assertEqual([j['rows'] for j in jobs],[32,32,10])
+        self.assertEqual([max(d.end for d in j['deps']) for j in jobs],[10,20,40])
+        rng = np.random.default_rng(1017)
+        matrix = rng.integers(-19,20,size=(74,16),dtype=np.int32)
+        weights = rng.integers(-7,8,size=(16,32),dtype=np.int32)
+        seen = []
+        result = []
+        for job in jobs:
+            rows = [i for start,count in job['physical_input_ranges'] for i in range(start,start+count)]
+            self.assertEqual(len(rows),job['rows'])
+            seen.extend(rows)
+            result.append(matrix[rows] @ weights)
+        self.assertEqual(sorted(seen),list(range(74)))
+        actual = np.concatenate(result)
+        for owner,count,_ in buckets:
+            start = owners[owner]['row_offset']
+            source = offsets[owner]
+            self.assertEqual(owners[owner]['rows'],count)
+            np.testing.assert_array_equal(actual[start:start+count], matrix[source:source+count] @ weights)
+
+    def test_append_orders_by_claim_but_gemm_waits_for_the_complete_bucket(self):
+        from .pipeline import pack_arrivals
+
+        # Owner 4 reserves first, then its second packet is delayed. The
+        # physical offsets follow the receiver counter, not HBM visibility.
+        claims = {4:Done(0,10), 1:Done(1,20), 2:Done(2,30)}
+        visible = {4:Done(3,90), 1:Done(4,40), 2:Done(5,60)}
+        jobs,owners = pack_arrivals([(2,21,visible[2]),(1,22,visible[1]),(4,25,visible[4])],
+                                    append_claims=claims)
+        self.assertEqual([(o,v['row_offset'],v['rows']) for o,v in owners.items()],
+                         [(4,0,25),(1,25,22),(2,47,21)])
+        self.assertEqual([j['rows'] for j in jobs],[32,32,4])
+        self.assertEqual([max(d.end for d in j['deps']) for j in jobs],[90,60,60])
+        self.assertFalse(any('physical_input_ranges' in j for j in jobs))
+
     def test_streaming_tiles_wait_for_their_arrivals(self):
         from .pipeline import pack_arrivals
         w=Workload(H,M,512,True,'gap_backfill','expert_streaming');w.s.context={'iteration_id':1,'layer_id':0}

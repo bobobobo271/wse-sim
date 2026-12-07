@@ -1,5 +1,15 @@
 # wse-sim
 
+## 最新 64 卡 Decode 与泳道图
+
+64 卡各处理 64 个请求，128K 上下文，无预热运行完整一步。WSE-lite 预测时延为 **59.359 ms**，每卡 **3,504.1 token/s**。DeepInfer 950DT 同批量官方曲线约为 **8,373.8 token/s/card**。两边均按每请求每步 3.25 个 token 折算。
+
+- [前五层可展开硬件泳道](resource_timeline.html)展示 Card 0 的 Die、Core、Cube、Vec、SRAM 和相关链路。下载 HTML 即可离线查看。
+- [前五层 64 卡阶段总览](front5_timeline.html)展示各卡的 Attention 与 MoE 阶段，可按层、按卡查看。
+- [对比报告](snapshot/ep64-b64/comparison.zh.md) · [完整运行摘要](snapshot/ep64-b64/summary.json) · [验收记录](snapshot/ep64-b64/verification.json) · [复现命令](designs/wse_parallel/fixed_ep64/README.md#b64-完整一步及同轮前五层泳道)
+
+## 八卡仿真框架
+
 八卡 WSE 上 DeepSeek-V4.1-Flash-1017 decode 的离散事件仿真框架。
 这是 **2026-12-02 的在研进度快照**，由 pyCircuit 的 `designs/WSE_parallel`
 基线及本地 `codex/wse8-decode` 改动独立导出，保留原目录结构。
@@ -46,8 +56,7 @@ PyPTO 生成真实计算 IR；完整尺寸测试采用合成数据/决策，缩�
 ![最近一次 B8 三步模型时间总览](snapshot/overview.svg)
 
 历史报告中的绝对路径和 `docs/gates/logs/` 指向原工作区的原始证据。
-大型 ELF、运行 bundle、HTML/Perfetto 全量 trace、权重和工具链未上传；
-Git 中保存源码、配置、压缩验证清单和关键摘要，不把未包含的历史文件当作随仓库交付。
+Git 中保存源码、配置、压缩验证清单、关键摘要和上面的两份 HTML。大型 ELF、全量 Perfetto trace、权重和工具链保存在各自的运行及依赖目录。
 
 ## 在现有依赖环境重跑
 

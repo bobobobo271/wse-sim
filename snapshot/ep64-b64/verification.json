@@ -1,0 +1,27 @@
+{
+  "passed": true,
+  "checks": {
+    "single_cold_step_drained": true,
+    "step_drained": true,
+    "all_stages": true,
+    "fixed_deployment": true,
+    "phase_dependencies": true,
+    "expert_contributions": true,
+    "engram_and_sampling": true,
+    "capacity": true,
+    "throughput": true,
+    "capture_from_this_run": true
+  },
+  "phase_audit": {
+    "events": 5632,
+    "violations": [],
+    "counts": {
+      "0/Attention ready-to-complete": 2752,
+      "0/MoE ready-to-complete": 2752,
+      "0/dspark.lm_head ready-to-complete": 64,
+      "0/target.lm_head ready-to-complete": 64
+    },
+    "semantics": "ready-to-complete dependency envelopes include queueing, not resource busy slices"
+  },
+  "summary_sha256": "cb655105290b54eae0fdef963712a576aa2aa3840d912aeb06987cce84c45ec4"
+}

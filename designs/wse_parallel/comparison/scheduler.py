@@ -175,12 +175,19 @@ class Scheduler:
         plan=self.plans.get((source,target))
         if plan is None:
             links=[]; offset=0; bottleneck=float('inf')
+            flight_overlap = self.hw.get('unicast_flight_overlap', False)
             for a,b in edges:
                 resource,bw,flight = self.link(a,b)
                 links.append((resource,a,b,offset,flight));offset+=flight
                 bottleneck=min(bottleneck,bw)
-            plan=(links,bottleneck);self.plans[source,target]=plan
-        links,bottleneck=plan
+                if flight_overlap:
+                    # Bound in-flight flits over a full credit RTT even across
+                    # consecutive packets, with one flit for boundary rounding.
+                    inflight = math.ceil(bw*2*flight/(64*66e9))+1
+                    flight_overlap = self.resources[resource].get('credit_flits',0) >= inflight
+            plan=(links,bottleneck,flight_overlap);self.plans[source,target]=plan
+        links,bottleneck,flight_overlap=plan
+        flight_overlap = flight_overlap and not collective
         ready=max((d.end for d in deps),default=0)
         launch=max(ready,max(self.free[r]-o for r,_,_,o,_ in links))
         active=math.ceil(wire*66e9/bottleneck)
@@ -196,27 +203,34 @@ class Scheduler:
             def span_at(t):
                 return max(at_clock(service_clock(t+o,calendar)+active,calendar)-(t+o)
                            for _,_,_,o,_ in links) if calendar else active
-            launch,span=self.common_window(ready,[(r,o,f) for r,_,_,o,f in links],span_at)
+            launch,span=self.common_window(ready,[(r,o,0 if flight_overlap else f) for r,_,_,o,f in links],span_at)
         if not self.capture or self.context.get('iteration_id') != 1:
             end=0
             for resource,a,b,o,flight in links:
-                start=launch+o;finish=start+span+flight
+                start=launch+o
+                duration=span if flight_overlap else span+flight
+                finish=start+duration
                 if self.reservations:self.reservations.reserve(resource,start,finish)
                 else:self.free[resource]=finish
-                end=max(end,finish)
+                end=max(end,start+span+flight)
                 stat=self.stats[resource]
-                stat['bytes']+=wire;stat['busy_ticks']+=span+flight
+                stat['bytes']+=wire;stat['busy_ticks']+=duration
                 stat['queue_ticks']+=start-ready;stat['events']+=1
             self.count+=len(links)+1
             return Done(self.count-1,end)
         ends=[]
         for resource,a,b,o,flight in links:
-            ends.append(self.event(name,resource,deps,not_before=launch+o,ticks=span+flight,nbytes=wire,
+            duration=span if flight_overlap else span+flight
+            ends.append(self.event(name,resource,deps,not_before=launch+o,ticks=duration,nbytes=wire,
                          transfer_id=transfer,source_router=source,target_router=target,
                          payload_bytes=nbytes,route_id=f'{source}>{target}',modeled_link=[a,b],
                          stream_launch_tick=launch,head_arrival_tick=launch+o,
                          calendar_window=calendar,credit_rate_Bps=bottleneck,
+                         tail_arrival_tick=launch+o+span+flight,flight_overlap=flight_overlap,
                          estimate_source='aggregate circuit-reserved stream; finite-credit rate bound; conservative shifted Calendar envelope',**meta))
+        if flight_overlap:
+            arrival=max(done.end+edge[-1] for done,edge in zip(ends,links))
+            ends.append(Done(-1,arrival))
         return self.join(name+'.destination_ready',ends)
 
     def tree(self, messages, deps, name, *, broadcast=False, collective=False):

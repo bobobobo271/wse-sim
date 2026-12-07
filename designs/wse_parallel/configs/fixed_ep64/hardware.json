@@ -50,9 +50,10 @@
     "interdie": "user_supplied 10 TB/s per directed die link; assumed 16384 credits, existing 4 ns flight",
     "server_network": "user_supplied: eight external ports/card at56GB/s each; the eight cards additionally share eight56GB/s server egress ports (448GB/s total/server/direction);8:1 aggregation is explicit",
     "mesh": "user_supplied: 8-card full mesh, each directed card pair56GB/s; seven internal ports/card,392GB/s total per card/direction",
-    "hbm_ports": "assumed four logical HBM ports, r37 per die, all sharing card 10 TB/s; requester selects local die port",
+    "hbm_ports": "user_supplied: HBM directly connects all 136 core SRAM endpoints, bypassing packet NoC and r37; read/write traffic shares card 10 TB/s and each existing SRAM 1 TB/s",
     "external_ports": "assumed r39 per die, one 128 GB/s router-width interface each; four interfaces share card mesh/NIC budgets; routers forward, no intermediate SRAM staging",
-    "server_router_mapping": "assumed: two fabric routers retained, four shared56GB/s ports/server/router; deterministic port=(source_card+destination_card)%8; same propagation/credit values as previous scenario"
+    "server_router_mapping": "assumed: two fabric routers retained, four shared56GB/s ports/server/router; deterministic port=(source_card+destination_card)%8; same propagation/credit values as previous scenario",
+    "hbm_arbitration": "assumed: buffer-free nonpreemptive joint HBM/SRAM lease, paced by slower aggregate or endpoint budget; existing HBM200ns plus SRAM10ns guard retained"
   },
   "mapping_version": "fixed-ep64-groups-v1",
   "groups": 8,
@@ -79,9 +80,10 @@
   "router_credit_flits": 4096,
   "noc_routing": "mesh_8x5_xy",
   "sram_endpoint_model": "independent_injection_ejection_shared_network",
-  "hbm_ports_per_card": 4,
+  "hbm_ports_per_card": 136,
   "card_mesh_ports": 7,
   "card_external_ports": 8,
   "server_shared_external_ports": 8,
-  "external_port_wire_Bps": 56000000000
+  "external_port_wire_Bps": 56000000000,
+  "hbm_connection_model": "direct_per_core_sram"
 }

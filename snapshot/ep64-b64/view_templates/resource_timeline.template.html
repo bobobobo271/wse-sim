@@ -1,0 +1,337 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>WSE-lite Decode · 硬件泳道</title>
+<style>
+:root{color-scheme:light;--ink:#15263b;--muted:#4c627c;--line:#d3deeb;--gutter:clamp(140px,26vw,246px)}
+*{box-sizing:border-box}
+body{margin:0;background:#f2f6fb;color:var(--ink);font:14px/1.5 system-ui,sans-serif}
+main{max-width:1500px;margin:auto;padding:20px clamp(10px,2.5vw,36px)}
+h1{font-size:clamp(21px,3vw,30px);margin:0}
+p{margin:7px 0;color:var(--muted)}
+a{color:#2056a0}
+section{background:white;border:1px solid var(--line);border-radius:10px;margin-top:14px;padding:12px}
+.controls,.legend{display:flex;flex-wrap:wrap;align-items:center;gap:6px 10px;margin-bottom:8px}
+button,select{font:inherit;color:var(--ink);border:1px solid #a9bad0;border-radius:5px;background:white;padding:4px 8px}
+button{cursor:pointer}
+button:hover{background:#eaf2fe}
+button:focus-visible{outline:2px solid #3063bd;outline-offset:-2px}
+.swatch{display:inline-block;width:12px;height:9px;margin-right:3px;border-radius:2px}
+#window{color:var(--muted);font-variant-numeric:tabular-nums}
+#viewer{border:1px solid var(--line);border-radius:6px;overflow:hidden}
+#heading{height:31px;background:#f2f7fe;border-bottom:1px solid var(--line);position:relative}
+#heading span{display:block;padding:5px 10px}
+#axis,#plot{display:block;position:absolute;left:var(--gutter);top:0}
+#plot{touch-action:pan-y;cursor:crosshair}
+#plot.dragging{cursor:grabbing}
+#frame{position:relative}
+#scroll{height:min(54vh,620px);min-height:160px;overflow:auto;background:#fff}
+#labels{position:relative}
+.label{position:absolute;display:flex;align-items:center;width:var(--gutter);height:26px;border:0;border-radius:0;padding-block:0;
+       font:inherit;text-align:left;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.label:nth-child(even){background:#f3f7fc}
+.label.group{font-weight:650}
+.label.leaf{cursor:default}
+.arrow{display:inline-block;width:19px;flex-shrink:0}
+#detail{background:#f7faff;border:1px solid var(--line);border-radius:6px;padding:8px 10px;margin-top:8px;
+        min-height:64px;white-space:pre-wrap;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
+footer{margin-top:13px}
+</style>
+<main>
+<h1>DeepSeek-V4.1-Flash-1017 · 硬件泳道</h1>
+<p id="scope"></p>
+<p><a href="front5_timeline.html">返回 64 卡阶段总览</a> · <a href="../../layer0_trace/layer0_card0.pftrace">独立第 0 层 Perfetto 文件</a></p>
+<section aria-label="可展开的硬件泳道">
+<div class="controls">
+  <label>主干层 <select id="layer"></select></label>
+  <button id="zoomIn">放大</button><button id="zoomOut">缩小</button>
+  <button id="left" aria-label="向更早时间平移">←</button><button id="right" aria-label="向更晚时间平移">→</button>
+  <button id="fit">适应时间范围</button><button id="core0">定位 Core 0</button>
+  <span id="window" role="status"></span>
+</div>
+<div class="legend" id="legend"></div>
+<p>点击左侧三角展开资源。点击时间条看事件详情，拖动平移，⌘/Ctrl + 滚轮缩放。</p>
+<div id="viewer">
+  <div id="heading"><span>资源 / 时间（ms）</span><canvas id="axis" aria-hidden="true"></canvas></div>
+  <div id="frame">
+    <div id="scroll" aria-label="资源轨道"><div id="labels"></div></div>
+    <canvas id="plot" aria-label="资源服务时间和队列等待"></canvas>
+  </div>
+</div>
+<div id="detail" aria-live="polite">点击一个资源事件查看起止时间、等待和依赖。</div>
+</section>
+<footer><p>折叠轨道显示所属子轨道服务区间的并集。浅色条是所选事件就绪后到开始前的排队时间。跨 Die 和卡间传输条使用仿真记录的链路预约时间。</p></footer>
+</main>
+<script id="meta" type="application/json">__META__</script>
+__BLOBS__
+<script>
+const $ = id => document.getElementById(id);
+const meta = JSON.parse($('meta').textContent);
+const scroll = $('scroll'), labels = $('labels'), plot = $('plot'), axis = $('axis');
+const format = (ticks, places = 6) => (ticks / 66000000).toFixed(places);
+const rowHeight = 26;
+const detailHint = '点击一个资源事件查看起止时间、等待和依赖。';
+const colors = {
+  Cube:'#245bb4', Vec:'#00826f', SRAM:'#a45f13', MEM:'#834c9d',
+  HBM:'#bf473c', NoC:'#377a89', Interdie:'#a44173', Interconnect:'#775194', Network:'#59677a'
+};
+for (const type of ['Cube','Vec','SRAM','MEM','HBM','NoC','Interdie','Interconnect']) {
+  const marker = document.createElement('span');
+  const swatch = document.createElement('i');
+  swatch.className = 'swatch';
+  swatch.style.background = colors[type];
+  marker.append(swatch, type === 'MEM' ? 'MEM 写回' : type);
+  $('legend').append(marker);
+}
+$('scope').textContent = meta.isolated ?
+  '同配置独立第 0 层 · 64 卡参与，硬件明细采集 Card 0 及相关外部链路 · 以该层开始为零点' :
+  '64 卡参与 · 主干第 0–4 层的硬件明细采集 Card 0 及相关外部链路 · 时间零点为完整 Decode 开始';
+for (let i = 0; i < meta.layer_events.length; i++) $('layer').add(new Option('第 ' + i + ' 层', i));
+let roots = [], rows = [], expanded = new Set(['Card 0']), selected = null, visibleHits = new Map();
+let lo = 0, hi = 1, minT = 0, maxT = 1, layer = 0, drag = null, requested = 0, frame = 0;
+const numeric = new Intl.Collator('en', {numeric:true});
+const order = ['Cube','Vec','SRAM','MEM'];
+
+function makeTree(events) {
+  const top = {children:new Map()};
+  for (const e of events) {
+    const path = meta.paths[e[0]].split('/').slice(1);
+    if (path[0] === 'Cards') path.shift();
+    let n = top;
+    for (const name of path) {
+      if (!n.children.has(name)) {
+        n.children.set(name, {name, path:n.path ? n.path + '/' + name : name, children:new Map(), events:[]});
+      }
+      n = n.children.get(name);
+    }
+    n.events.push(e);
+  }
+  function populate(node) {
+    node.children = [...node.children.values()].sort((a,b) => {
+      const ia = order.indexOf(a.name), ib = order.indexOf(b.name);
+      return ia >= 0 && ib >= 0 ? ia - ib : numeric.compare(a.name,b.name);
+    });
+    node.events?.sort((a,b) => a[1] - b[1] || a[5] - b[5]);
+    for (const child of node.children) populate(child);
+  }
+  populate(top);
+  return top.children;
+}
+function intervals(node) {
+  if (node.cache) return node.cache;
+  if (!node.children.length) return node.events;
+  const spans = [];
+  for (const n of node.children) for (const e of intervals(n)) spans.push(e);
+  spans.sort((a,b) => a[1]-b[1] || a[2]-b[2]);
+  const union = [];
+  for (const e of spans) {
+    const tail = union.at(-1);
+    if (tail && e[1] <= tail[2]) tail[2] = Math.max(tail[2], e[2]);
+    else union.push([null,e[1],e[2]]);
+  }
+  return node.cache = union;
+}
+function setRows() {
+  rows = [];
+  function visit(n, depth) {
+    rows.push({n,depth});
+    if (expanded.has(n.path)) for (const child of n.children) visit(child, depth+1);
+  }
+  for (const root of roots) visit(root, 0);
+  labels.replaceChildren();
+  labels.style.height = rows.length * rowHeight + 'px';
+  for (const [i,{n,depth}] of rows.entries()) {
+    const branch = n.children.length > 0;
+    const btn = document.createElement(branch ? 'button' : 'div');
+    btn.className = 'label ' + (branch ? 'group' : 'leaf');
+    btn.style.top = i * rowHeight + 'px';
+    btn.style.paddingLeft = 5 + 13 * depth + 'px';
+    btn.title = n.path;
+    const arrow = document.createElement('span');
+    arrow.className = 'arrow';
+    const open = expanded.has(n.path);
+    arrow.textContent = branch ? (open ? '▾' : '▸') : '';
+    const shownName = n.name === 'MEM' ? 'MEM · 写回' : n.name;
+    btn.append(arrow, shownName);
+    if (branch) {
+      btn.setAttribute('aria-expanded', open);
+      btn.onclick = () => {
+        if (open) expanded.delete(n.path); else expanded.add(n.path);
+        setRows();
+      };
+    }
+    labels.append(btn);
+  }
+  renderSoon();
+}
+async function loadLayer() {
+  const ticket = ++requested;
+  layer = +$('layer').value;
+  $('window').textContent = '正在读取第 ' + layer + ' 层…';
+  $('detail').textContent = detailHint;
+  selected = null;
+  roots = [];
+  setRows();
+  try {
+    const packed = atob($('blob-' + layer).textContent);
+    const bytes = Uint8Array.from(packed,c=>c.charCodeAt(0));
+    const deflated = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'));
+    const raw = await new Response(deflated).text();
+    if (ticket !== requested) return;
+    const events = raw.trimEnd().split('\n').map(line=>JSON.parse(line));
+    if (events.length !== meta.layer_events[layer]) throw new Error('事件数校验失败');
+    roots = makeTree(events);
+    minT = meta.min_tick[layer];
+    maxT = meta.max_tick[layer];
+    lo = minT;
+    hi = maxT;
+    scroll.scrollTop = 0;
+    setRows();
+  } catch (err) {
+    if (ticket === requested) $('window').textContent = '读取失败 · ' + err.message;
+  }
+}
+function canvas(element,width,height) {
+  const ratio = window.devicePixelRatio || 1;
+  element.style.width = width + 'px';
+  element.style.height = height + 'px';
+  if (element.width !== Math.round(width * ratio)) element.width = Math.round(width * ratio);
+  if (element.height !== Math.round(height * ratio)) element.height = Math.round(height * ratio);
+  const ctx = element.getContext('2d');
+  ctx.setTransform(ratio,0,0,ratio,0,0);
+  ctx.clearRect(0,0,width,height);
+  return ctx;
+}
+function trackColor(n) {
+  if (n.children.length) return '#7790ae';
+  if (colors[n.name]) return colors[n.name];
+  return colors[n.path.split('/').find(name=>colors[name])] || colors.Network;
+}
+function firstAt(events,tick) {
+  let a=0, b=events.length;
+  while(a<b) {
+    const mid=(a+b)>>1;
+    if(events[mid][2]<=tick) a=mid+1; else b=mid;
+  }
+  return a;
+}
+function draw() {
+  const gutter = parseFloat(getComputedStyle(plot).left);
+  const width = scroll.clientWidth - gutter, height = scroll.clientHeight;
+  if (width < 10 || height < 1) return;
+  const ctx = canvas(plot,width,height), time = canvas(axis,width,30);
+  visibleHits = new Map();
+  if (!rows.length) return;
+  const x = t => (t-lo)/(hi-lo)*width;
+  const steps = Math.max(2,Math.min(10,Math.floor(width/100)));
+  const places = Math.max(2,Math.ceil(-Math.log10((hi-lo)/66000000/steps))+1);
+  const scrollY = scroll.scrollTop;
+  const first = Math.floor(scrollY/rowHeight);
+  const last = Math.min(rows.length, Math.ceil((scrollY+height)/rowHeight));
+  for (let i=first;i<last;i++) {
+    ctx.fillStyle = i%2 ? '#f3f7fc' : '#ffffff';
+    ctx.fillRect(0,i*rowHeight-scrollY,width,rowHeight);
+  }
+  time.font = '12px system-ui';
+  for (let i=0;i<=steps;i++) {
+    const xx = Math.min(width-1, i*width/steps);
+    ctx.fillStyle = '#d9e3ef';
+    ctx.fillRect(xx,0,1,height);
+    time.fillStyle = '#405771';
+    time.textAlign = i===0 ? 'left' : i===steps ? 'right' : 'center';
+    time.fillText(format(lo+(hi-lo)*i/steps,places),xx,20);
+  }
+  for (let i=first;i<last;i++) {
+    const {n} = rows[i], y = i*rowHeight-scrollY+5;
+    const detail = !n.children.length;
+    const track = intervals(n);
+    const hits = [];
+    ctx.fillStyle = trackColor(n);
+    for (let j=firstAt(track,lo);j<track.length && track[j][1]<hi;j++) {
+      const e=track[j];
+      const a=Math.max(0,x(e[1])), b=Math.min(width,x(e[2]));
+      ctx.fillRect(a,y,Math.max(0.7,b-a),16);
+      if (detail) hits.push({a,b,e});
+    }
+    if (detail) visibleHits.set(i,hits);
+    if (detail && selected && n.events[0][0] === selected[0]) {
+      const [,start,end,ready] = selected;
+      const left = Math.max(0,x(ready)), right = Math.min(width,x(start));
+      ctx.fillStyle = '#f1c986';
+      if(right>left) ctx.fillRect(left,y+6,right-left,4);
+      ctx.strokeStyle = '#112943';
+      const a = Math.max(0,x(start)), b = Math.min(width,x(end));
+      if (b>a) ctx.strokeRect(a+0.5,y+0.5,Math.max(1,b-a),15);
+    }
+  }
+  $('window').textContent = format(lo,3)+' – '+format(hi,3)+' ms · '+meta.layer_events[layer].toLocaleString()+' 条事件';
+}
+function renderSoon() {
+  if (!frame) frame=requestAnimationFrame(()=>{frame=0;draw();});
+}
+function range(first,span) {
+  if (!rows.length) return;
+  span=Math.min(maxT-minT,Math.max(330,span));
+  lo=Math.max(minT,Math.min(maxT-span,first));
+  hi=lo+span;
+  renderSoon();
+}
+function zoom(multiplier,anchor=0.5) {
+  const span=(hi-lo)*multiplier;
+  range(lo+anchor*(hi-lo-span),span);
+}
+$('layer').onchange=loadLayer;
+$('fit').onclick=()=>range(minT,maxT-minT);
+$('zoomIn').onclick=()=>zoom(0.55);
+$('zoomOut').onclick=()=>zoom(1.8);
+$('left').onclick=()=>range(lo-(hi-lo)*0.4,hi-lo);
+$('right').onclick=()=>range(lo+(hi-lo)*0.4,hi-lo);
+$('core0').onclick=()=>{
+  if (!roots.length) return;
+  for(const path of ['Card 0','Card 0/Die 0','Card 0/Die 0/Core 0']) expanded.add(path);
+  setRows();
+  const row=rows.findIndex(({n})=>n.path==='Card 0/Die 0/Core 0');
+  if(row>=0) scroll.scrollTop=row*rowHeight;
+};
+scroll.addEventListener('scroll',renderSoon);
+plot.addEventListener('wheel',ev=>{
+  ev.preventDefault();
+  if(ev.ctrlKey || ev.metaKey) zoom(ev.deltaY<0?0.8:1.25,ev.offsetX/plot.clientWidth);
+  else scroll.scrollTop+=ev.deltaY;
+},{passive:false});
+plot.addEventListener('pointerdown',ev=>{
+  if (ev.button!==0) return;
+  drag={x:ev.clientX,lo,span:hi-lo,moved:false};
+  plot.setPointerCapture(ev.pointerId);
+});
+plot.addEventListener('pointermove',ev=>{
+  if (!drag || !drag.moved && Math.abs(ev.clientX-drag.x)<5) return;
+  drag.moved=true;
+  plot.classList.add('dragging');
+  range(drag.lo-(ev.clientX-drag.x)*drag.span/plot.clientWidth,drag.span);
+});
+plot.addEventListener('pointerup',ev=>{
+  const moved=drag?.moved;
+  drag=null;
+  plot.classList.remove('dragging');
+  if(moved) return;
+  const row=Math.floor((ev.offsetY+scroll.scrollTop)/rowHeight);
+  if(rows[row]?.n.children.length) { labels.children[row].click(); return; }
+  const hit=visibleHits.get(row)?.find(h=>ev.offsetX>=h.a && ev.offsetX<=Math.max(h.a+1,h.b));
+  if(!hit) return;
+  const [path,start,end,ready,op,id,bytes,flops,deps]=hit.e;
+  selected=hit.e;
+  $('detail').textContent=[
+    meta.paths[path]+' · '+meta.ops[op]+' · 事件 #'+id,
+    '就绪 '+format(ready)+' ms　开始 '+format(start)+' ms　完成 '+format(end)+' ms',
+    '服务 '+format(end-start)+' ms　排队 '+format(start-ready)+' ms　'+bytes.toLocaleString()+
+    ' B　'+flops.toLocaleString()+' FLOPs　依赖 '+(deps.length?deps.map(d=>'#'+d).join(', '):'无')
+  ].join('\n');
+  renderSoon();
+});
+plot.addEventListener('pointercancel',()=>{drag=null;plot.classList.remove('dragging');});
+new ResizeObserver(renderSoon).observe(scroll);
+loadLayer();
+</script>
+</html>

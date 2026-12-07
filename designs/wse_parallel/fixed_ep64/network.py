@@ -1,6 +1,6 @@
 """Per-die 8x5 mesh and distributed SRAM endpoints with shared card I/O.
 
-0..10239: die routers (r0..33 attach SRAM; r37 HBM, r38 die port,
+0..10239: die routers (r0..33 attach SRAM; r37 legacy HBM only, r38 die port,
 r39 external port). LEAF..LEAF+7: reserved; SPINE..SPINE+1:
 fabric routers; GATE..GATE+63: shared card interfaces, not cores/SRAM.
 All four dies can inject/eject at their own external port. Card NIC and mesh
@@ -16,6 +16,7 @@ SERVER_PORT=GATE+64
 EXTERNAL_PORTS=8
 
 def hbm_router(card,die):
+    """Legacy mesh-HBM scenario only; direct-per-core workloads never call it."""
     assert 0<=card<64 and 0<=die<4
     return card*160+die*40+37
 
@@ -88,5 +89,6 @@ def link(s,a,b):
         s.resource(parent,'System/Interconnect','server_fabric',server_id=server)
         key=f'{parent}/Router {r} Shared Port {port} '+('TX' if a==endpoint else 'RX')
         bw=h['server_uplink_wire_Bps']/8;flight=h['router_link_ticks'];credit=h['router_credit_flits']
-    s.resource(key,parent,'link',source_router=a,target_router=b,raw_Bps=bw,flight_ticks=flight)
+    s.resource(key,parent,'link',source_router=a,target_router=b,raw_Bps=bw,flight_ticks=flight,
+               credit_flits=credit)
     return key,min(bw,credit*64*66e9/(2*flight)),flight

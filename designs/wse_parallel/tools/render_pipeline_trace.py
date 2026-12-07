@@ -29,7 +29,8 @@ def render(trace,out):
         ax.broken_barh([(a/66e3,(b-a)/66e3)],(names.index(f'bank {bank}')-.32,.64),facecolors=colors[bank],alpha=.35,edgecolors='#444',linewidth=.6)
         ax.text((a+b)/2/66e3,names.index(f'bank {bank}'),f'M32 tile {tile}',ha='center',va='center',fontsize=10)
     ax.set(xlim=(left/66e3,right/66e3),yticks=range(len(names)),yticklabels=names,xlabel='Model time (us, isolated layer starts at 0)')
-    ax.set_title('当前mesh + expert_streaming：Card0 / G0 / Core0，前三个M32块\n实际事件窗口；缓冲条为首次服务至输出完成包络，不表示持续计算',fontproperties=FONT,fontsize=13)
+    slot_count=manifest['hardware'].get('comm_slots',1)
+    ax.set_title(f'{slot_count}个通信槽 · Card0 / G0 / Core0 · 前三个M32块\n计算和搬运条来自资源服务事件，bank条覆盖从首次服务到输出完成的区间',fontproperties=FONT,fontsize=13)
     ax.grid(axis='x',alpha=.25);fig.tight_layout()
     for ext in ['png','svg']:fig.savefig(out/f'pipeline_preview.{ext}',dpi=150)
     plt.close(fig)
@@ -62,6 +63,26 @@ $('fit').onclick=fit;$('apply').onclick=()=>{lo=+$('start').value;hi=Math.max(lo
 $('expert').onclick=()=>{$('scope').value='/Core 0/';$('filter').value='expert';fit()};
 cv.onwheel=e=>{e.preventDefault();let q=Math.max(0,Math.min(1,(e.offsetX-290)/(cv.width-305))),at=lo+q*(hi-lo),span=(hi-lo)*(e.deltaY>0?1.25:.8);lo=Math.max(0,at-q*span);hi=lo+span;draw()};cv.onmousedown=e=>drag={x:e.offsetX,lo,hi};cv.onmousemove=e=>{if(!drag)return;let d=(e.offsetX-drag.x)*(drag.hi-drag.lo)/(cv.width-305);lo=Math.max(0,drag.lo-d);hi=lo+drag.hi-drag.lo;draw()};window.onmouseup=()=>drag=null;
 cv.onclick=e=>{let h=hit.find(h=>e.offsetX>=h.a&&e.offsetX<=h.b&&e.offsetY>=h.y&&e.offsetY<=h.y+22);if(h){chosen=h.e.id;$('detail').textContent=JSON.stringify(h.e,null,2);draw()}};fit();</script>'''
+    reference = manifest.get('reference_full_run')
+    if reference:
+        import html as html_util
+        import os
+        start=html.index('<section><h2>硬件拓扑与容量')
+        end=html.index('</section>',start)+len('</section>')
+        full_path=Path(reference['path'])
+        full_trace=html_util.escape(os.path.relpath(full_path.parent.parent/'views/decode_phases.pftrace',out))
+        html=html[:start]+f'''<section><h2>采集范围</h2><p>完整一步为 {reference['step_ms']:.3f} ms。下方是同配置下独立复跑的第0层，时长 {manifest['layer_ms']:.3f} ms。通信区使用 {slot_count} 槽。</p><p>SRAM轨表示模型中的端口读写和端点服务，MEM轨表示计算阶段的写回。原生Trace也包含HBM、片上网络、跨Die和卡间链路。</p><p><a href="{full_trace}">完整一步的阶段Trace</a></p></section>'''+html[end:]
+        html=html.replace('64卡 WSE：当前mesh拓扑、参数与流水','64卡 WSE：第0层详细资源泳道')
+    elif manifest.get('hbm_connectivity') == 'direct_per_core_sram':
+        start=html.index('<section><h2>硬件拓扑与容量')
+        end=html.index('</section>',start)+len('</section>')
+        html=html[:start]+'<section><h2>硬件拓扑与容量</h2><p>HBM直接连接136个核SRAM，共享10 TB/s/card；SRAM之间仍走mesh和共享跨Die/跨卡端口。详细参数与假设见下图。</p><img src="../hbm_direct_topology.png"><p><a href="../hbm_direct_topology.svg">拓扑SVG</a> · <a href="../views/index.html">完整运行的阶段流水</a></p></section>'+html[end:]
+        html=html.replace('64卡 WSE：当前mesh拓扑、参数与流水','64卡 WSE：HBM直连与实际单层流水')
+    if trace.resolve() != (out/'../layer0_trace').resolve():
+        import html as html_util
+        import os
+        relative_trace=html_util.escape(os.path.relpath(trace,out))
+        html=html.replace('href="../layer0_trace/',f'href="{relative_trace}/')
     html=html.replace('__DATA__',json.dumps(data,separators=(',',':'))).replace('__MAX__',str(manifest['layer_ms']*1000))
     summary=trace.parent/'b64/summary.json'
     if summary.exists():
