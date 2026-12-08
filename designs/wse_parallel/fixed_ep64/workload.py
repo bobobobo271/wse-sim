@@ -10,12 +10,12 @@ import numpy as np
 from comparison.workload import Workload as PreviousWorkload
 from comparison.scheduler import Scheduler,Done,split
 from comparison.topology import resources,router
-from .mapping import GROUPS,MAIN,AUX,align,columns,packed,physical,slot_table
+from .mapping import GROUPS,MAIN,AUX,align,columns,expert_columns,packed,physical,router_k_cores,slot_table
+from .mhc_normalization import MHC_CORES, coefficient_row_offset, normalize_coefficients, residual_rsqrt
+from .compression_projection import COMPRESSION_DIE_CORES, compression_split_enabled
 from .network import hbm_router
 from .pipeline import bank_layout, route_ready_groups
 from .vector_cost import vector_workers
-
-MHC_CORES = MAIN[::8]
 
 class Workload(PreviousWorkload):
     def __init__(self,h,m,batch,capture=False,scheduling_policy="gap_backfill",pipeline_policy="serial"):
@@ -32,31 +32,77 @@ class Workload(PreviousWorkload):
         if h.get('return_ready_order',False) and pipeline_policy!='expert_streaming':
             raise ValueError('source-ready returns require expert_streaming')
         self.route_group_masks=[]
+        self.route_row_groups=[]
+        self.relay_row_records=[]
+        relay_flag=h.get('moe_server_relay_dispatch',False)
+        relay_duplicates=h.get('moe_relay_duplicate_rows',False)
+        if relay_flag:
+            from .server_dispatch import CARDS_PER_SERVER, RELAY_ROW, dispatch_window
+            if h.get('moe_split_dispatch'):
+                raise ValueError('server relay owns the cross-server dispatch windows')
+        stream_returns=h.get('moe_stream_return_tiles',False)
+        if stream_returns and (combine_rows<4 or not h.get('return_ready_order')):
+            raise ValueError('streamed return tiles require ready-order returns and combine groups of at least four rows')
         rng=np.random.default_rng(h['seed'])
+        prefer_owner_server=h.get('moe_replica_owner_server',False)
+        split_entry_only = h.get('moe_split_dispatch_entry_only',False)
         for it in range(2):
             for layer in [40,41,42,*range(40)]:
                 draft=layer>=40;ne,top,q=(128,3,self.b*3) if draft else (384,6,self.b*4)
-                split_dispatch = not draft and h.get('moe_split_dispatch', False)
+                split_dispatch = (not draft and h.get('moe_split_dispatch',False)
+                                  and (not split_entry_only or layer==0))
                 route={};totals=np.zeros((64,3 if draft else 7),dtype=np.int64)
                 group_masks={}
+                row_order={} if stream_returns and not draft else None
+                relay_records={} if relay_flag and not draft else None
                 for owner in range(64):
                     # Uniform starting expert, fixed coprime spacing: distinct top-k.
                     ids=(rng.integers(0,ne,(q,1))+np.arange(top)*17)%ne
                     counts=defaultdict(int)
                     masks=defaultdict(int)
+                    groups=defaultdict(bytearray) if row_order is not None else None
+                    relay_tokens=defaultdict(list) if relay_records is not None else None
+                    encoded=bytearray() if relay_records is not None else None
                     for qi,row in enumerate(ids):
                         group_bit=1 << (qi//combine_rows) if combine_rows else 0
-                        for expert in row:
-                            card,slot=physical(int(expert),owner,qi,layer,draft)
-                            bucket = (card,slot,qi//128) if split_dispatch else (card,slot)
+                        placements=(physical(int(expert),owner,qi,layer,draft,
+                                             prefer_owner_server=prefer_owner_server) for expert in row)
+                        duplicate_servers=None
+                        if relay_tokens is not None and relay_duplicates:
+                            placements=list(placements)
+                            duplicate_servers=set()
+                            visited=set()
+                            for card,_ in placements:
+                                server=card//CARDS_PER_SERVER
+                                if server in visited:
+                                    duplicate_servers.add(server)
+                                visited.add(server)
+                        for card,slot in placements:
+                            if (relay_tokens is not None and card//CARDS_PER_SERVER!=owner//CARDS_PER_SERVER
+                                    and (duplicate_servers is None or card//CARDS_PER_SERVER in duplicate_servers)):
+                                window=dispatch_window(qi,card//CARDS_PER_SERVER,relay_tokens)
+                                bucket=(card,slot,window)
+                                encoded.extend(RELAY_ROW.pack(qi,card,slot,window))
+                            else:
+                                bucket = (card,slot,qi//128) if split_dispatch else (card,slot)
                             counts[bucket]+=1;totals[card,slot]+=1
                             if combine_rows:
                                 masks[bucket] |= group_bit
+                            if groups is not None:
+                                groups[bucket].append(qi//combine_rows)
+                    if row_order is not None:
+                        row_order[owner] = b''.join(groups[key] for key in counts)
+                    if relay_records is not None:
+                        relay_records[owner]=bytes(encoded)
                     route[owner]=dict(counts)
                     if combine_rows:
                         group_masks[owner]=dict(masks)
                 assert int(totals.sum())==64*q*top
                 self.routing.append(route);self.route_totals.append(totals)
+                if relay_flag:
+                    self.relay_row_records.append(relay_records)
+                if stream_returns:
+                    self.route_row_groups.append(row_order)
                 if combine_rows:
                     self.route_group_masks.append(group_masks)
         self.memory=self.capacity()
@@ -70,7 +116,31 @@ class Workload(PreviousWorkload):
                                        combine_release_lead_ticks=0,max_combine_release_lead_ticks=0)
         if h.get('moe_expert_wave_interleave'):
             self.pipeline_stats.update(expert_waves_issued=0,expert_wave_group_switches=0)
+        if stream_returns:
+            self.pipeline_stats.update(stream_return_buckets=0,stream_return_fragments=0,
+                                       stream_return_advanced_rows=0,stream_return_lead_ticks=0)
         self.phase=None
+        self.decode_wave_layout = None
+        self.decode_owner_waves = {}
+
+    def decode_input_waves(self, card, dependency, layer):
+        if (self.decode_wave_layout is None or not 0<layer<40
+                or layer in self.decode_wave_layout['whole_layer_attention']
+                or layer in self.return_sram_index_aliases):
+            return ()
+        version, complete, waves = self.decode_owner_waves.get(card,(None,None,()))
+        if version != (self.iteration,layer-1) or dependency != complete:
+            return ()
+        return waves
+
+    def decode_layer_frontier(self, dependencies, layer):
+        return min(min((wave.end for wave in self.decode_input_waves(card,dep,layer)),default=dep.end)
+                   for card,dep in enumerate(dependencies))
+
+    def decode_residual_offsets(self, first):
+        layout = self.decode_wave_layout
+        assert 0<=first<layout['residual_rows']
+        return {core:base+first*layout['residual_row_bytes'] for core,base in layout['residual_base'].items()}
 
     def specs(self):
         """Actual matrix storage shapes and fixed output-column owners."""
@@ -81,6 +151,10 @@ class Workload(PreviousWorkload):
                 if name == 'wo_b' and self.h.get('attention_wo_b_split_k', False):
                     for group, lanes in enumerate(GROUPS):
                         yield f'{layer}.wo_b.{group}', k//len(GROUPS), n, dt, lanes
+                elif name == 'router' and layer < 40 and self.h.get('moe_router_split_k'):
+                    placement = router_k_cores(self.h)
+                    for part, lanes in enumerate(placement):
+                        yield f'{layer}.router_k{part}', k//len(placement), n, dt, lanes
                 else:
                     yield f'{layer}.{name}',k,n,dt,cores
             for g in range(8):
@@ -90,8 +164,15 @@ class Workload(PreviousWorkload):
                 yield f'{layer}.shared.{name}',k,n,'fp8',GROUPS[7]
             if layer in (2,8,14,20):
                 ratio=self.m['compress_ratios'][layer]
-                yield f'{layer}.compress',5120,512,'fp32' if ratio==2 else 'bf16',GROUPS[0]
-                if ratio==2:yield f'{layer}.compress_gate',5120,512,'fp32',GROUPS[0]
+                if compression_split_enabled(self.h,self.m,layer):
+                    for part, lanes in enumerate(COMPRESSION_DIE_CORES):
+                        yield f'{layer}.compress_k{part}',1280,512,'fp32',lanes[:8]
+                        yield f'{layer}.compress_gate_k{part}',1280,512,'fp32',lanes[8:]
+                else:
+                    yield f'{layer}.compress',5120,512,'fp32' if ratio==2 else 'bf16',GROUPS[0]
+                    if ratio==2:
+                        gate_cores = GROUPS[0][8:] if self.h.get('kv_split_compression_gate') else GROUPS[0]
+                        yield f'{layer}.compress_gate',5120,512,'fp32',gate_cores
                 yield f'{layer}.index_k',512,128,'bf16',GROUPS[0]
             if layer in (2,8,14,20,24,28,32,36):
                 yield f'{layer}.index_q',1280,4096,'fp8',MAIN
@@ -113,7 +194,7 @@ class Workload(PreviousWorkload):
             for layer in layers:
                 for slot in slots:
                     for name,k,n in [('gate',5120,2304),('up',5120,2304),('down',2304,5120)]:
-                        spec=columns(n)
+                        spec=expert_columns(n,balanced=not draft and self.h.get('expert_balanced_columns',False))
                         for i,c in enumerate(GROUPS[slot]):
                             size=sum(packed(k,pad,'fp4') for _,_,pad in spec[i])
                             routed[c]+=allocate(c,f'{layer}.slot{slot}.{name}',size,'routed_fp4_scales')
@@ -163,17 +244,30 @@ class Workload(PreviousWorkload):
                 'kv_bytes':kv,'swa_bytes':swa,'hb_workspace_spool':spool,'index_prefix_sram':index,
                 'fixed_placement_across_batches':True,'init_minimum_seconds':sum(usage)/10e12,'initialization_measured':False}
 
-    def stage(self,card,name,deps,flops,traffic,*,unit='Vec',dtype='bf16',shape=None,cores=None,per_core=None,output_bytes=None,outputs=None,kv_formats=None,**meta):
+    def stage(self,card,name,deps,flops,traffic,*,unit='Vec',dtype='bf16',shape=None,cores=None,per_core=None,output_bytes=None,outputs=None,kv_formats=None,cube_flops_per_cycle=None,cube_launches=1,**meta):
         cores=tuple(cores or self.current_cores);s=self.s;deps=tuple(deps)
         parts=per_core or [(split(int(flops),len(cores),i),split(int(traffic),len(cores),i)) for i in range(len(cores))]
+        if self.h.get('mhc_distributed_norm') and s.context.get('layer_id',40)<40 and name in (
+                'mHC.attn_post','mHC.ffn_post'):
+            rows = flops//(5120*40)
+            start = meta.get('token_offset',s.context.get('query_tile',0)*32)
+            meta['coefficient_row_offset_bytes'] = coefficient_row_offset(self.mhc_coefficient_layout,name,start,rows)
+            parts = [(work,nbytes+rows*20*4) for work,nbytes in parts]
+            if self.h.get('mhc_carried_mix'):
+                deps += (self.carried_coefficients(card,name,start,s.context['layer_id']),)
+                meta.update(coefficient_layer_id=s.context['layer_id'],coefficient_role=name.split('.')[1].split('_')[0])
         flops=sum(f for f,n in parts);traffic=sum(n for f,n in parts)
         self.ledger[name]['FLOPs']+=flops;self.ledger[name]['logical_bytes']+=traffic;self.ledger[name]['calls']+=1
+        if unit=='Cube':
+            peak = (self.h['cube_flops_per_s_per_core'][dtype] if cube_flops_per_cycle is None
+                    else cube_flops_per_cycle*self.h['core_hz'])
+            cube_rate = peak*self.h['cube_efficiency']
         ready=max((d.end for d in deps),default=0);ends=[]
         for i,(c,(f,n)) in enumerate(zip(cores,parts)):
             if not f and not n:continue
             key=f'System/Cards/Card {card}/Die {c//34}/Core {c}'
             read_ticks=self.h['sram_first_ticks']+math.ceil(n*66e9/self.h['sram_Bps_per_core'])
-            ct=640+math.ceil(f*66e9/(self.h['cube_flops_per_s_per_core'][dtype]*self.h['cube_efficiency'])) if unit=='Cube' else 320+math.ceil(max(n,f*4)*66e9/(256*self.h['core_hz']*self.h['vec_efficiency']))
+            ct=640*cube_launches+math.ceil(f*66e9/cube_rate) if unit=='Cube' else 320+math.ceil(max(n,f*4)*66e9/(256*self.h['core_hz']*self.h['vec_efficiency']))
             workers=()
             if kv_formats is not None and 'ssm_vector' in self.h:
                 workers=vector_workers(self.h,'kv',*kv_formats[i])
@@ -189,6 +283,8 @@ class Workload(PreviousWorkload):
             else:
                 cm=dict(meta)
                 if 'output_columns_by_lane' in cm:cm['output_columns']=cm.pop('output_columns_by_lane')[i]
+                if 'staging_output_offsets' in cm:cm['staging_output_offset_bytes']=cm.pop('staging_output_offsets')[c]
+                if 'staging_input_offsets' in cm:cm['staging_input_offset_bytes']=cm.pop('staging_input_offsets')[c]
                 read=s.event(name+'.read',key+'/SRAM',deps,ticks=read_ticks,nbytes=n,**cm)
                 task=s.event(name,key+'/'+unit,[read],ticks=ct,flops=f,dtype=dtype,tensor_tile_range={'core_partition':i,'cores':len(cores),'shape':shape},
                              vec_worker_ticks=workers,estimate_source='SSM tile calibration' if workers else 'fixed template analytical per-core cost',**cm)
@@ -262,6 +358,9 @@ class Workload(PreviousWorkload):
 
     def shared_return(self,card,q,dep):return dep
 
+    def shared_return_groups(self,card,q,dep,tile_rows):
+        return self.shared_return(card,q,dep)
+
     def dispatch_buckets(self, route, routes, source_spools):
         for owner, counts in route.items():
             for key, count in sorted(counts.items()):
@@ -286,11 +385,17 @@ class Workload(PreviousWorkload):
 
     def tp(self,card,dep,nbytes,name):return self.collective(card,dep,nbytes,name,self.current_cores)
 
-    def gemm(self,card,name,key,m,deps,*,k=None,n=None,cores=None,storage=None):
+    def gemm(self,card,name,key,m,deps,*,k=None,n=None,cores=None,storage=None,result_bytes=None):
         if key in self.weights:
             info=self.weights[key];k,n,storage=info['k'],info['n'],info['dtype'];shards=info['shards'];cores=tuple(x['core'] for x in shards)
         else:
-            cores=tuple(cores);shards=[{'core':c,'bytes':sum(packed(k,pad,storage) for _,_,pad in tiles),'resident':True,'columns':tiles} for c,tiles in zip(cores,columns(n,len(cores)))]
+            cores=tuple(cores)
+            layer, _, tensor = key.partition('.')
+            balanced = (storage=='fp4' and self.h.get('expert_balanced_columns',False)
+                        and tensor.startswith('slot') and layer.isdecimal() and int(layer)<40)
+            partition = expert_columns(n,len(cores),balanced=balanced)
+            shards=[{'core':c,'bytes':sum(packed(k,pad,storage) for _,_,pad in tiles),'resident':True,'columns':tiles}
+                    for c,tiles in zip(cores,partition)]
         miss=sum(x['bytes'] for x in shards if not x['resident'])
         loaded=self.weight_refill(card,shards,deps,name+'.weight_refill',key) if miss else self.s.join(name+'.resident',deps)
         mt=math.ceil(m/32);kp=math.ceil(k/128)*128
@@ -314,7 +419,8 @@ class Workload(PreviousWorkload):
         compute=self.stage(card,name,[loaded],0,0,unit='Cube',dtype=compute_dtype,cores=cores,per_core=parts,outputs=[m*sum(v for _,v,_ in x['columns'])*4 for x in shards],shape=[m,k,n],
                 logical_FLOPs=2*m*k*n,padded_M=mt*32,padded_K=kp,tile=[32,128,64],weight_tensor=key,
                 output_columns_by_lane=[x['columns'] for x in shards],group_id=next((g for g,v in enumerate(GROUPS) if tuple(cores)==v),-1))
-        result_bytes = 4 if split_k else 2
+        if result_bytes is None:
+            result_bytes = 4 if split_k else 2
         return self.stage(card,name+'.k_reduce',[compute],0,0,cores=cores,per_core=reductions,outputs=[m*sum(v for _,v,_ in x['columns'])*result_bytes for x in shards],
                           reduction='FP32 partial sum across K128 tiles; no free allreduce')
 
@@ -334,30 +440,82 @@ class Workload(PreviousWorkload):
                       contributions * (len(cores)+1))
         if scratch > self.h['core_workspace_bytes']:
             raise ValueError('mHC split-K operands exceed the reserved workspace')
+        carried = self.h.get('mhc_carried_mix') and s.context['layer_id']<40
+        projection = {c:self.mhc_overlap_scratch[c]['projection_base'] for c in cores} if carried else {}
+        lease = self.mhc_projection_release.get(card) if carried else None
         inputs = [(router(card,core),router(card,cores[i//8]),lane_bytes)
                   for i,core in enumerate(MAIN) if core != cores[i//8]]
-        input_reads = [s.memory(card,lane_bytes,[dep],name+'.input_sram_read',hbm=False,core=c)
+        input_reads = [s.memory(card,lane_bytes,[dep,lease] if lease is not None else [dep],
+                               name+'.input_sram_read',hbm=False,core=c)
                        for i,c in enumerate(MAIN) if c != cores[i//8]]
         fetched = s.tree(inputs,input_reads,name+'.input_shards',collective=True)
-        input_writes = [s.memory(card,7*lane_bytes,[fetched],name+'.input_sram_write',
-                                 hbm=False,core=c) for c in cores]
+        input_writes = [s.memory(card,7*lane_bytes,[fetched],name+'.input_sram_write',hbm=False,core=c,
+                                 **({'staging_offset_bytes':projection[c]} if carried else {})) for c in cores]
         partial = self.gemm(card,name,key,q,input_writes)
-        partial_reads = [s.memory(card,contributions,[partial],name+'.partial_sram_read',
-                                  hbm=False,core=c) for c in cores[1:]]
+        partial_reads = [s.memory(card,contributions,[partial],name+'.partial_sram_read',hbm=False,core=c,
+                                  **({'staging_offset_bytes':projection[c]+8*lane_bytes} if carried else {}))
+                         for c in cores[1:]]
         gathered = s.tree([(router(card,c),root,contributions) for c in cores[1:]],
                           partial_reads,name+'.partial_gather',collective=True)
         available = s.memory(card,contributions*(len(cores)-1),[gathered],
-                             name+'.partial_sram_write',hbm=False,core=cores[0])
-        return self.stage(card,name+'.partial_reduce',[available],q*n*(len(cores)-1),
+                             name+'.partial_sram_write',hbm=False,core=cores[0],
+                             **({'staging_offset_bytes':projection[cores[0]]} if carried else {}))
+        done = self.stage(card,name+'.partial_reduce',[available],q*n*(len(cores)-1),
                           contributions*len(cores),cores=(cores[0],),
                           output_bytes=contributions,accumulator_dtype='fp32')
+        return done
+
+    def carried_coefficients(self,card,name,first,layer):
+        role = 'ffn' if 'ffn' in name else 'attn'
+        version,done = self.mhc_wave_coefficients[card,role,first]
+        if version != (self.iteration,layer):
+            raise ValueError(f'stale mHC {role} coefficients on Card {card}, layer {layer}, row {first}')
+        return done
+
+    def carried_mhc_input(self,card,dep,rows,name,first,source,source_layer,*,output_bytes):
+        deps = [dep]
+        traffic = rows*5120*8
+        meta = dict(coefficient_layer_id=source_layer,coefficient_role=source or 'identity')
+        if source:
+            deps.append(self.carried_coefficients(card,source,first,source_layer))
+            traffic += len(MAIN)*rows*4*4
+            meta['coefficient_row_offset_bytes'] = coefficient_row_offset(self.mhc_coefficient_layout,source,first,rows)
+        if name=='mHC.attn_pre.mix' and self.s.context.get('decode_input_wave'):
+            meta['staging_input_offsets'] = self.decode_residual_offsets(first)
+        work = rows*5120*(7 if name=='target.hc_head.pre_mix' else 4*20)
+        return self.stage(card,name,deps,work,traffic,cores=MAIN,output_bytes=output_bytes,**meta)
 
     def mhc(self,card,dep,q,name):
         suffix='mhc_ffn' if 'ffn' in name else 'mhc_attn';layer=self.s.context['layer_id']
+        distributed_norm = (self.h.get('mhc_distributed_norm') and layer<40
+                            and 'attention_buffer_bank' in self.s.context)
+        distributed = ((self.h.get('moe_router_split_k') and layer<40 and name=='mHC.ffn_pre')
+                       or (name=='mHC.attn_pre' and compression_split_enabled(self.h,self.m,layer)))
+        output = q*5120*2 if distributed else None
+        carried = self.h.get('mhc_carried_mix') and distributed_norm
+        if carried:
+            first = self.s.context['query_tile']*32
+            role = 'ffn' if 'ffn' in name else 'attn'
+            incoming = 'attn' if role=='ffn' else 'ffn' if layer else None
+            incoming_layer = layer if role=='ffn' else layer-1
+            mixed = self.carried_mhc_input(card,dep,q,name+'.mix',first,incoming,
+                                           incoming_layer,output_bytes=output)
         coeff=self.mhc_coefficients(card,dep,q,name+'.coefficients',f'{layer}.{suffix}')
-        coeff=self.s.tree([(router(card,GROUPS[0][0]),router(card,c),q*24*4) for c in AUX],[coeff],name+'.coefficient_delivery',broadcast=True)
-        v=self.stage(card,name+'.sinkhorn_norm',[coeff],q*(20*16*12+5120*4*3),q*5120*8,cores=AUX)
-        return self.stage(card,name+'.mix',[v],q*5120*4*20,q*5120*8,cores=MAIN)
+        if distributed_norm:
+            norm, scale_offset = residual_rsqrt(self,card,dep,q,name)
+            v, scale = normalize_coefficients(self,card,q,name,coeff,norm,scale_offset)
+        else:
+            coeff=self.s.tree([(router(card,GROUPS[0][0]),router(card,c),q*24*4) for c in AUX],[coeff],name+'.coefficient_delivery',broadcast=True)
+            v=self.stage(card,name+'.sinkhorn_norm',[coeff],q*(20*16*12+5120*4*3),q*5120*8,cores=AUX)
+        if carried:
+            self.mhc_projection_release[card] = scale
+            self.mhc_wave_coefficients[card,role,first] = ((self.iteration,layer),v)
+            return mixed
+        if distributed_norm:
+            offset = coefficient_row_offset(self.mhc_coefficient_layout,name,self.s.context['query_tile']*32,q)
+            return self.stage(card,name+'.mix',[v],q*5120*4*20,q*5120*8+len(MAIN)*q*4*4,
+                              cores=MAIN,output_bytes=output,coefficient_row_offset_bytes=offset)
+        return self.stage(card,name+'.mix',[v],q*5120*4*20,q*5120*8,cores=MAIN,output_bytes=output)
 
     def attention(self,card,dep,layer,q,draft):
         # Fixed M32 stream keeps complete broadcasts and quantized working sets
@@ -505,10 +663,21 @@ class Workload(PreviousWorkload):
             stored=self.moe_dispatch(owner,dest,slot,count,[routes[owner]],source_spools[owner],logical_expert=(dest+64*slot if slot<(2 if draft else 6) else (dest-32)%64),input_row_offset=row_offsets[owner,dest,slot])
             yield (owner,dest,slot),count,stored
 
+    def before_moe_returns(self, layer, q, draft):
+        """Allow independent traffic to reserve existing resources before returns."""
+
+    def moe_early_expert_slots(self, layer, draft):
+        if draft or not self.h.get('moe_interleave_dispatch_return'):
+            return None
+        # The two replica groups and one of the five full-load groups per card.
+        # Rotate the full-load group across cards/layers to spread Die traffic.
+        return tuple(tuple(sorted((0,1+(card+layer)%5,6))) for card in range(64))
+
     def moe(self,inputs,q,draft):
         s=self.s;layer=s.context['layer_id'];top=3 if draft else 6;route=self.routing[self.route_cursor];totals=self.route_totals[self.route_cursor]
         tile_rows=self.h.get('combine_tile_rows',0)
         masks=self.route_group_masks[self.route_cursor] if tile_rows else None
+        row_groups = self.route_row_groups[self.route_cursor] if self.route_row_groups else None
         self.route_cursor+=1
         routes,shared,source_spools=self.prepare_moe_inputs(inputs,q,draft,layer)
         inbox=defaultdict(list);buckets=defaultdict(list)
@@ -519,56 +688,56 @@ class Workload(PreviousWorkload):
             for key,count in sorted(route[owner].items()):
                 expert = key[:2]
                 row_offsets[owner,*key]=row_counts[expert];row_counts[expert]+=count
-        for key,count,stored in self.dispatch_moe_buckets(route,routes,source_spools,masks,row_offsets,draft):
-            expert = key[1:3]
-            inbox[expert].append(stored);buckets[expert].append((key,count,stored))
         experts={};streamed={}
         interleave = not draft and self.h.get('moe_expert_wave_interleave',False)
-        for c in range(64):
-            pending_waves = []
-            for slot in range(3 if draft else 7):
-                if self.pipeline_policy=='expert_streaming':
-                    from .pipeline import pack_arrivals
-                    physical_offsets = append_claims = None
-                    if not draft and self.h.get('moe_arrival_tiles',False):
-                        physical_offsets = {key: row_offsets[key] for key,_,_ in buckets[c,slot]}
-                    if not draft and self.h.get('moe_receiver_append',False):
-                        append_claims = {key: self.expert_inbox_claims[key] for key,_,_ in buckets[c,slot]}
-                    jobs,owners=pack_arrivals(buckets[c,slot],physical_offsets=physical_offsets,
-                                              append_claims=append_claims);outputs=[]
-                    if append_claims is not None:
-                        for key,rows,visible in buckets[c,slot]:
-                            claim = append_claims[key]
-                            assert claim.end <= visible.end
-                            if s.capture:
-                                s.event('expert.inbox_append_address',None,[claim],
-                                        owner_card=key[0],destination_card=c,physical_slot=slot,
-                                        claim_event_id=claim.id,input_row_offset=owners[key]['row_offset'],
-                                        reserved_rows=rows)
-                        self.pipeline_stats['expert_inbox_append_tiles'] += len(jobs)
-                    elif physical_offsets is None:
-                        assert all(v['row_offset']==row_offsets[key] for key,v in owners.items())
-                    assert sum(j['rows'] for j in jobs)==int(totals[c,slot])
-                    if interleave:
-                        waves = self.expert(c,slot,int(totals[c,slot]),[inputs[c]],layer,
-                                            input_jobs=jobs,tile_outputs=outputs,yield_waves=True)
-                        self._queue_expert_wave(pending_waves,experts,c,slot,waves)
+
+        def execute_experts(slots_by_card):
+            for c in range(64):
+                pending_waves = []
+                for slot in slots_by_card[c]:
+                    if self.pipeline_policy=='expert_streaming':
+                        from .pipeline import pack_arrivals
+                        physical_offsets = append_claims = None
+                        if not draft and self.h.get('moe_arrival_tiles',False):
+                            physical_offsets = {key: row_offsets[key] for key,_,_ in buckets[c,slot]}
+                        if not draft and self.h.get('moe_receiver_append',False):
+                            append_claims = {key: self.expert_inbox_claims[key] for key,_,_ in buckets[c,slot]}
+                        jobs,owners=pack_arrivals(buckets[c,slot],physical_offsets=physical_offsets,
+                                                  append_claims=append_claims);outputs=[]
+                        if append_claims is not None:
+                            for key,rows,visible in buckets[c,slot]:
+                                claim = append_claims[key]
+                                assert claim.end <= visible.end
+                                if s.capture:
+                                    s.event('expert.inbox_append_address',None,[claim],
+                                            owner_card=key[0],destination_card=c,physical_slot=slot,
+                                            claim_event_id=claim.id,input_row_offset=owners[key]['row_offset'],
+                                            reserved_rows=rows)
+                            self.pipeline_stats['expert_inbox_append_tiles'] += len(jobs)
+                        elif physical_offsets is None:
+                            assert all(v['row_offset']==row_offsets[key] for key,v in owners.items())
+                        assert sum(j['rows'] for j in jobs)==int(totals[c,slot])
+                        if interleave:
+                            waves = self.expert(c,slot,int(totals[c,slot]),[inputs[c]],layer,
+                                                input_jobs=jobs,tile_outputs=outputs,yield_waves=True)
+                            self._queue_expert_wave(pending_waves,experts,c,slot,waves)
+                        else:
+                            experts[c,slot]=self.expert(c,slot,int(totals[c,slot]),[inputs[c]],layer,
+                                                        input_jobs=jobs,tile_outputs=outputs)
+                        streamed[c,slot]=(owners,outputs)
+                        all_ready=max((d.end for d in inbox[c,slot]),default=0)
+                        self.pipeline_stats['early_input_tiles']+=sum(max([inputs[c].end]+[d.end for d in j['deps']])<all_ready for j in jobs)
+                        self.pipeline_stats['contribution_rows']+=sum(j['rows'] for j in jobs)
                     else:
-                        experts[c,slot]=self.expert(c,slot,int(totals[c,slot]),[inputs[c]],layer,
-                                                    input_jobs=jobs,tile_outputs=outputs)
-                    streamed[c,slot]=(owners,outputs)
-                    all_ready=max((d.end for d in inbox[c,slot]),default=0)
-                    self.pipeline_stats['early_input_tiles']+=sum(max([inputs[c].end]+[d.end for d in j['deps']])<all_ready for j in jobs)
-                    self.pipeline_stats['contribution_rows']+=sum(j['rows'] for j in jobs)
-                else:
-                    experts[c,slot]=self.expert(c,slot,int(totals[c,slot]),[inputs[c],*inbox[c,slot]],layer)
-            prior_slot = None
-            while pending_waves:
-                _,slot,waves = heappop(pending_waves)
-                self.pipeline_stats['expert_waves_issued'] += 1
-                self.pipeline_stats['expert_wave_group_switches'] += prior_slot is not None and slot != prior_slot
-                self._queue_expert_wave(pending_waves,experts,c,slot,waves)
-                prior_slot = slot
+                        experts[c,slot]=self.expert(c,slot,int(totals[c,slot]),[inputs[c],*inbox[c,slot]],layer)
+                prior_slot = None
+                while pending_waves:
+                    _,slot,waves = heappop(pending_waves)
+                    self.pipeline_stats['expert_waves_issued'] += 1
+                    self.pipeline_stats['expert_wave_group_switches'] += prior_slot is not None and slot != prior_slot
+                    self._queue_expert_wave(pending_waves,experts,c,slot,waves)
+                    prior_slot = slot
+
         def return_inputs(key,count):
             dest,slot = key[1:3]
             if self.pipeline_policy!='expert_streaming':
@@ -583,38 +752,125 @@ class Workload(PreviousWorkload):
             return ready,meta
 
         ready_returns={}
-        if self.h.get('return_ready_order',False):
+        fragments_by_owner = defaultdict(list) if row_groups is not None else None
+
+        def issue_returns(slots_by_card):
+            if not self.h.get('return_ready_order',False):
+                return
+            from .pipeline import return_fragment_key, stream_return_fragments
             pending=[]
             for owner,counts in route.items():
+                cursor = 0
                 for bucket,count in counts.items():
                     key = (owner,*bucket)
+                    if bucket[1] not in slots_by_card[bucket[0]]:
+                        cursor += count
+                        continue
                     deps,meta=return_inputs(key,count)
-                    pending.append((max(d.end for d in deps),key,count,deps,meta))
+                    ready=max(d.end for d in deps)
+                    if fragments_by_owner is not None:
+                        if len(deps)>1 and min(d.end for d in deps)<ready:
+                            _,outputs=streamed[key[1:3]]
+                            fragments = stream_return_fragments(
+                                meta['output_row_offset'],row_groups[owner][cursor:cursor+count],outputs)
+                            assert sum(n for _,n,_,_ in fragments)==count
+                            self.pipeline_stats['stream_return_buckets'] += 1
+                            self.pipeline_stats['stream_return_fragments'] += len(fragments)
+                            for i,(offset,n,done,mask) in enumerate(fragments):
+                                fragment=return_fragment_key(key,i)
+                                info=dict(meta,output_row_offset=offset,output_rows=n,
+                                          return_tile_fragment=i,token_group_mask=mask)
+                                pending.append((done.end,fragment,n,[done],info))
+                                fragments_by_owner[owner].append((fragment,mask))
+                                if done.end<ready:
+                                    self.pipeline_stats['stream_return_advanced_rows'] += n
+                                    self.pipeline_stats['stream_return_lead_ticks'] += (ready-done.end)*n
+                            cursor += count
+                            continue
+                        fragments_by_owner[owner].append((key,masks[owner][bucket]))
+                        cursor += count
+                    if self.h.get('moe_return_early_wave_priority') and not draft:
+                        meta['token_group_mask'] = masks[owner][bucket]
+                    pending.append((ready,key,count,deps,meta))
+                if row_groups is not None:
+                    assert cursor==len(row_groups[owner])
             # Static output-ready timestamps are already known here. Reserve the
             # finite endpoints in release order, before unrelated late buckets
             # can lease their slots. Tie-break by stable bucket identity.
-            ready_returns=self.schedule_ready_returns(pending)
+            ready_returns.update(self.schedule_ready_returns(pending))
+
+        def start_early_returns(slots):
+            execute_experts(slots)
+            self.before_moe_returns(layer,q,draft)
+            if self.h.get('moe_interleave_reserve_dispatch_slots'):
+                with self.comm_release.reserve_first_half(AUX):
+                    issue_returns(slots)
+            else:
+                issue_returns(slots)
+
+        early_slots = self.moe_early_expert_slots(layer,draft)
+        ready_expert_cut = not draft and self.h.get('moe_interleave_ready_experts')
+        if ready_expert_cut:
+            ready_slots = [[] for _ in range(64)]
+            delivered_rows = defaultdict(int)
+            early_expert_count = 0
+            cut = (int((totals>0).sum())+7)//8
+        for delivery in self.dispatch_moe_buckets(route,routes,source_spools,masks,row_offsets,draft):
+            if delivery is None:
+                assert early_slots is not None
+                start_early_returns(early_slots)
+                continue
+            key,count,stored = delivery
+            expert = key[1:3]
+            inbox[expert].append(stored);buckets[expert].append((key,count,stored))
+            if ready_expert_cut:
+                delivered_rows[expert] += count
+                if delivered_rows[expert]==totals[expert]:
+                    card,slot = expert
+                    ready_slots[card].append(slot)
+                    early_expert_count += 1
+                    if early_expert_count==cut:
+                        early_slots = tuple(tuple(sorted(slots)) for slots in ready_slots)
+                        start_early_returns(early_slots)
+                        ready_expert_cut = False
+
+        all_slots = range(3 if draft else 7)
+        if early_slots is None:
+            final_slots = (all_slots,)*64
+        else:
+            final_slots = tuple(tuple(slot for slot in all_slots if slot not in early)
+                                for early in early_slots)
+        execute_experts(final_slots)
+        if early_slots is None:
+            self.before_moe_returns(layer,q,draft)
+        issue_returns(final_slots)
 
         result=[]
         for owner,counts in route.items():
             responses=[]
             marked=[]
-            for bucket,count in sorted(counts.items()):
-                key = (owner,*bucket)
-                if ready_returns:
-                    response=ready_returns[key]
-                else:
-                    dest,slot = bucket[:2]
-                    deps,meta=return_inputs(key,count)
-                    response=self.moe_return(dest,slot,owner,count,deps,**meta)
-                responses.append(response)
-                if masks is not None:
-                    marked.append((masks[owner][bucket],response))
-            shared_ready=self.shared_return(owner,q,shared[owner])
+            if fragments_by_owner is not None:
+                marked=[(mask,ready_returns[key]) for key,mask in fragments_by_owner[owner]]
+                responses=[done for _,done in marked]
+            else:
+                for bucket,count in sorted(counts.items()):
+                    key = (owner,*bucket)
+                    if ready_returns:
+                        response=ready_returns[key]
+                    else:
+                        dest,slot = bucket[:2]
+                        deps,meta=return_inputs(key,count)
+                        response=self.moe_return(dest,slot,owner,count,deps,**meta)
+                    responses.append(response)
+                    if masks is not None:
+                        marked.append((masks[owner][bucket],response))
             if tile_rows:
+                shared_ready=self.shared_return_groups(owner,q,shared[owner],tile_rows)
                 groups=route_ready_groups(marked,shared_ready,q,tile_rows)
-                latest=max(d.end for d in (*responses,shared_ready))
+                shared_items = shared_ready if isinstance(shared_ready,tuple) else (shared_ready,)
+                latest=max(d.end for d in (*responses,*shared_items))
                 completed=[]
+                by_row = {} if self.decode_wave_layout is not None and not draft else None
                 for group,deps in groups:
                     offset=group*tile_rows;rows=min(tile_rows,q-offset)
                     lead=latest-max(d.end for d in deps)
@@ -624,9 +880,20 @@ class Workload(PreviousWorkload):
                     self.pipeline_stats['max_combine_release_lead_ticks']=max(lead,self.pipeline_stats['max_combine_release_lead_ticks'])
                     tile_meta=dict(owner_card=owner,token_offset=offset,token_rows=rows)
                     combine=self.stage(owner,'moe.weighted_combine',deps,rows*top*5120*2,rows*(top+1)*5120*2,cores=MAIN,**tile_meta)
-                    completed.append(self.stage(owner,'mHC.ffn_post',[combine],rows*5120*40,rows*5120*8,cores=MAIN,**tile_meta))
-                result.append(s.join('moe.owner_chunks_complete',completed))
+                    if by_row is not None:
+                        tile_meta.update(staging_output_offsets=self.decode_residual_offsets(offset),
+                                         output_bytes=rows*5120*8)
+                    done = self.stage(owner,'mHC.ffn_post',[combine],rows*5120*40,rows*5120*8,cores=MAIN,**tile_meta)
+                    completed.append(done)
+                    if by_row is not None:
+                        by_row[group] = done
+                owner_complete = s.join('moe.owner_chunks_complete',completed)
+                if by_row is not None:
+                    self.decode_owner_waves[owner] = ((self.iteration,layer),owner_complete,
+                                                      tuple(by_row[i] for i in range(len(groups))))
+                result.append(owner_complete)
                 continue
+            shared_ready=self.shared_return(owner,q,shared[owner])
             combine=self.stage(owner,'moe.weighted_combine',[shared_ready,*responses],q*top*5120*2,q*(top+1)*5120*2,cores=MAIN)
             result.append(self.stage(owner,'mHC.ffn_post',[combine],q*5120*40,q*5120*8,cores=MAIN))
         return result
@@ -646,9 +913,10 @@ class Workload(PreviousWorkload):
         for it in range(warmups+1):
             self.iteration=it;s.context={'iteration_id':it+1-warmups,'run_id':f'fixed-ep64-b{self.batch}'}
             for layer in [40,41,42,*range(40)]:
+                frontier=self.decode_layer_frontier(deps,layer)
                 if before_layer is not None:
-                    before_layer(layer, min(d.end for d in deps))
-                s.advance_frontier(min(d.end for d in deps))
+                    before_layer(layer, frontier)
+                s.advance_frontier(frontier)
                 s.context['layer_id']=layer;draft=layer>=40;q=self.b*(3 if draft else 4)
                 if self.h.get('progress') and layer in (40,0,10,20,30):print(f'B={self.batch} iteration={it} layer={layer}',flush=True)
                 if layer in (40,0):deps=[self.stage(c,'draft.embedding' if draft else 'target.embedding',[d],q*5120*2,q*5120*2,cores=AUX) for c,d in enumerate(deps)]
@@ -669,6 +937,11 @@ class Workload(PreviousWorkload):
             s.advance_frontier(min(d.end for d in deps))
             s.context['layer_id']=43;done=[];q=self.b*4
             for c,d in enumerate(deps):
+                if self.h.get('mhc_carried_mix'):
+                    collapsed = [self.carried_mhc_input(c,d,min(32,q-first),'target.hc_head.pre_mix',
+                                 first,'ffn',39,output_bytes=min(32,q-first)*5120*2)
+                                 for first in range(0,q,32)]
+                    d = s.join('target.hc_head.ready',collapsed)
                 norm=self.stage(c,'target.output_norm',[d],q*5120*12,q*5120*4,cores=AUX)
                 head=self.gemm(c,'target.lm_head','lm_head',q,[norm])
                 sampled=self.stage(c,'target.verify_sample',[head],q*129280*14,q*129280*4,cores=AUX)

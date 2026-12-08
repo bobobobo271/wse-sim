@@ -146,6 +146,85 @@ class DirectMemory(unittest.TestCase):
         self.assertTrue(all(e['buffering']=='paced_buffer_free' for e in services))
         self.assertEqual(max(s.free.values()),done.end)
 
+    def test_first_access_overlap_uses_finite_descriptors_and_one_data_port(self):
+        hardware = dict(H,hbm_pipeline_first_access=True)
+        rate = hardware['sram_Bps_per_core']
+        data_lease = hardware['sram_first_ticks']+(10240*TICKS_PER_SECOND+rate-1)//rate
+        single_latency = hardware['hbm_first_ticks']+data_lease
+        for policy in ('gap_backfill','append'):
+            traced = self.scheduler(True,policy,hardware)
+            untraced = self.scheduler(False,policy,hardware)
+            for s in (traced,untraced):
+                base=s.direct_read(0,[(1,10240)],[],'a')
+                independent=s.direct_read(0,[(2,10240)],[],'b')
+                same_endpoint=s.direct_read(0,[(1,10240)],[],'c')
+                stored=s.direct_write(0,[(3,10240)],[same_endpoint],'store')
+                consumed=s.direct_read(0,[(4,10240)],[stored],'load')
+                self.assertEqual(base.end,single_latency)
+                self.assertEqual(independent.end-base.end,data_lease)
+                self.assertGreaterEqual(same_endpoint.end-base.end,single_latency)
+                self.assertGreaterEqual(consumed.end-stored.end,single_latency)
+            self.assertEqual(dict(traced.stats),dict(untraced.stats))
+            self.assertEqual(traced.direct_hbm.stats,untraced.direct_hbm.stats)
+            events={row['op_name']:row for row in traced.events}
+            self.assertLess(events['b.command']['start_tick'],events['a.command']['end_tick'])
+            self.assertGreaterEqual(events['c.command']['start_tick'],events['a.command']['end_tick'])
+            self.assertGreaterEqual(events['load.command']['start_tick'],events['store.visible']['end_tick'])
+            port=traced.stats['System/Cards/Card 0/HBM/Aggregate port']
+            self.assertEqual(port['bytes'],5*10240)
+            self.assertEqual(port['busy_ticks'],5*data_lease)
+            self.assertLessEqual(port['bytes']*TICKS_PER_SECOND,port['busy_ticks']*H['hbm_Bps_per_card'])
+            self.assertEqual(max(traced.free.values()),consumed.end)
+
+    def test_distinct_srams_share_a_fixed_card_budget(self):
+        hardware = dict(H,hbm_pipeline_first_access=True,hbm_concurrent_shares=True)
+        rate = hardware['sram_Bps_per_core']
+        width = hardware['hbm_Bps_per_card']//rate
+        ready = Done(-1,555)
+        for policy in ('gap_backfill','append'):
+            traced = self.scheduler(True,policy,hardware)
+            untraced = self.scheduler(False,policy,hardware)
+            results = []
+            for s in (traced,untraced):
+                first = [s.direct_read(0,[(core,1_000_000)],[ready],f'read{core}') for core in range(width)]
+                self.assertEqual(len({event.end for event in first}),1)
+                delayed = s.direct_write(0,[(width,1_000_000)],[ready],'delayed_write')
+                independent = s.direct_write(1,[(width,1_000_000)],[ready],'other_card')
+                verify = s.direct_read(0,[(0,11)],[delayed],'consume')
+                self.assertEqual(independent.end,first[0].end)
+                self.assertGreater(delayed.end,first[0].end)
+                self.assertGreater(verify.end,delayed.end)
+                results.append((first,delayed,independent,verify))
+            self.assertEqual(results[0],results[1])
+            self.assertEqual(dict(traced.stats),dict(untraced.stats))
+            by_lane = {}
+            for event in traced.events:
+                if event['op_name'].endswith('.hbm'):
+                    by_lane.setdefault(event['resource'],[]).append(event)
+                    self.assertLessEqual(event['bytes']*TICKS_PER_SECOND,rate*event['active_ticks'])
+            self.assertEqual(len([lane for lane in by_lane if '/Card 0/' in lane]),width)
+            for spans in by_lane.values():
+                spans.sort(key=lambda event:event['start_tick'])
+                self.assertTrue(all(a['end_tick']<=b['start_tick'] for a,b in zip(spans,spans[1:])))
+            self.assertEqual(sum(e['bytes'] for spans in by_lane.values() for e in spans),(width+2)*1_000_000+11)
+            with self.assertRaisesRegex(ValueError,'explicit'):
+                traced.memory(0,64,[],'implicit')
+
+    def test_shared_multicore_request_fits_a_joint_gap(self):
+        hardware = dict(H,hbm_pipeline_first_access=True,hbm_concurrent_shares=True,
+                        hbm_Bps_per_card=2*H['sram_Bps_per_core'],hbm_first_ticks=10,sram_first_ticks=0)
+        s = self.scheduler(hardware=hardware)
+        upcoming = s.direct_read(0,[(2,512)],[Done(-1,200)],'upcoming')
+        a = s.direct_read(0,[(0,512),(1,511)],[Done(-1,100)],'both_shares')
+        b = s.direct_read(0,[(0,512),(1,511)],[Done(-1,172)],'queued_shares')
+        self.assertLess(a.end,upcoming.end)
+        self.assertGreater(b.end,upcoming.end)
+        hbm = [e for e in s.events if e['op_name']=='queued_shares.hbm']
+        self.assertEqual(len(hbm),2)
+        self.assertEqual({e['start_tick'] for e in hbm},{upcoming.end})
+        self.assertEqual(sum(e['bytes'] for e in hbm),1023)
+        self.assertEqual({e['end_tick'] for e in hbm},{b.end})
+
 
 if __name__=='__main__':
     unittest.main()

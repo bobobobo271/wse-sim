@@ -59,7 +59,7 @@ class GemmPipelineMixin:
                        dtype=dtype, estimate_source='existing per-core formula; bounded N64 subkernel', **meta)
         return s.event(name + '.writeback', key + '/MEM', [task], ticks=costs[2], nbytes=written, **meta)
 
-    def gemm(self, card, name, key, m, deps, *, k=None, n=None, cores=None, storage=None):
+    def gemm(self, card, name, key, m, deps, *, k=None, n=None, cores=None, storage=None, result_bytes=None):
         deps = tuple(deps)
         info = self.weights.get(key)
         if info:
@@ -67,7 +67,10 @@ class GemmPipelineMixin:
         # Scope is explicit: routed expert M32 kernels have an outer bank lease.
         bank = self.s.context.get('expert_buffer_bank')
         if storage != 'fp4' or not 0 < m <= 32 or bank not in (0, 1):
-            return super().gemm(card, name, key, m, deps, k=k, n=n, cores=cores, storage=storage)
+            return super().gemm(card, name, key, m, deps, k=k, n=n, cores=cores,
+                                storage=storage, result_bytes=result_bytes)
+        if result_bytes not in (None, 2):
+            raise ValueError('FP4 expert pipeline writes two-byte results')
         if not 0 < k <= 5120:
             raise ValueError('FP4 N64 pipeline scratch supports K<=5120')
         layout = optimized_bank_layout(self.h['core_staging_bytes'])

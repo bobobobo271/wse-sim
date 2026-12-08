@@ -2,7 +2,8 @@
 from math import ceil
 
 from comparison.topology import router
-from .mapping import MAIN
+from .mapping import AUX, MAIN
+from comparison.scheduler import split
 from .vector_cost import vector_workers
 
 
@@ -10,8 +11,48 @@ TILE = 64
 HEADS = 32
 HEAD_DIM = 128
 WINDOW = 8
+MX_QUERY_WINDOW = 4
+QUERY_KEY_WINDOW = 2
+MX_QUERY_KEY_WINDOW = 3
+CELLREG_PER_PE_BYTES = 256*1024
 SCORE_BYTES = HEADS*TILE*4
 TICKS_PER_SECOND = 66_000_000_000
+MX_KEY_BYTES = HEAD_DIM+HEAD_DIM//32
+# Native M32 x K128 x N64 MX dot: 524288 FLOPs in 128 active
+# Cube cycles on one PE. Aggregate admission keeps the existing efficiency.
+MX_FLOPS_PER_PE_CYCLE = 4096
+
+
+def prefetch_immutable_prefix(w, card, prefix, acquired, layout):
+    """Move and widen the shared historical prefix without waiting for query projection."""
+    s = w.s
+    packed = layout['packed_prefix_staging']
+    pieces = [split(prefix,len(MAIN),i)*68 for i in range(len(MAIN))]
+    assert max(pieces) <= packed['bytes']
+    reads = [s.memory(card,sum(pieces[i*16:(i+1)*16]),[acquired],
+                      'index.prefix_source_read',hbm=False,core=AUX[i]) for i in range(len(AUX))]
+    delivered = s.tree([(router(card,AUX[i//16]),router(card,core),pieces[i])
+                        for i,core in enumerate(MAIN)],reads,'index.prefix_cache_delivery')
+    staged = [s.memory(card,size,[delivered],'index.prefix_staging_write',
+                       hbm=False,core=core,workspace_offset_bytes=packed['offset'])
+              for core,size in zip(MAIN,pieces)]
+    if 'query_mx' in layout['bank_fields']:
+        shared = prefix//len(MAIN)
+        complete = shared//TILE*TILE
+        mx_size = complete*MX_KEY_BYTES
+        tail = shared-complete
+        assert mx_size+tail*HEAD_DIM*2 <= layout['immutable_prefix_per_core']
+        mx = w.stage(card,'index.prefix_fp4_widen',staged,complete*len(MAIN)*HEAD_DIM*3,
+                     complete*len(MAIN)*68,cores=MAIN,output_bytes=mx_size*len(MAIN),
+                     input_offset_bytes=packed['offset'],workspace_offset_bytes=0,
+                     scale_offset_bytes=complete*HEAD_DIM,value_dtype='fp8_e4m3',scale_dtype='e8m0')
+        bf16 = w.stage(card,'index.query_key_dequant',staged,tail*len(MAIN)*HEAD_DIM*2,
+                       tail*len(MAIN)*68,cores=MAIN,output_bytes=tail*len(MAIN)*HEAD_DIM*2,
+                       input_offset_bytes=packed['offset']+complete*68,workspace_offset_bytes=mx_size,
+                       index_key_scope='immutable_prefix_bf16_tail')
+        return mx,bf16
+    return w.stage(card,'index.query_key_dequant',staged,prefix*128*2,prefix*68,cores=MAIN,
+                   output_bytes=prefix*256,index_key_scope='immutable_prefix',workspace_offset_bytes=0)
 
 
 def shard_panels(positions, prefix, shards=len(MAIN)):
@@ -21,6 +62,111 @@ def shard_panels(positions, prefix, shards=len(MAIN)):
     if rem or prefix_rem or not 0 < shared <= width or width % TILE:
         raise ValueError('tiled index score requires equal whole N64 key shards')
     return tuple(start+TILE <= shared for start in range(0,width,TILE))
+
+
+def score_index_span(w, card, rows, layout, positions, first, count, deps, scope):
+    """Score a per-core tile range into its columns of the existing row-major score bank."""
+    s = w.s
+    width, tail = divmod(positions,len(MAIN))
+    assert not tail and first%TILE==count%TILE==0 and 0<count<=width-first
+    region = layout['bank_fields']['scores']
+    stride = width*4
+    assert rows*stride<=region['valid_bytes']
+    offset = s.context['attention_buffer_bank']*w.attention_layout['bank_stride_bytes']+region['offset']
+    n = count*len(MAIN)
+    traffic = rows*n*HEAD_DIM*2
+    operand_reads = {}
+    mx = scope=='immutable_prefix_tiles' and 'query_mx' in layout['bank_fields']
+    key_stride = MX_KEY_BYTES if mx else HEAD_DIM*2
+    peak = None
+    query_window = WINDOW
+    cube_launches = 1
+    if mx:
+        query_window = w.h.get('index_mx_query_window',MX_QUERY_WINDOW)
+        peak = MX_FLOPS_PER_PE_CYCLE*w.h['ssm_vector']['pes']
+        cube_launches = ceil(rows/(query_window*w.h['ssm_vector']['pes']))
+        operand_reads.update(index_native_cube_cycles_per_pe_tile=128,
+                             index_value_dtype='e4m3',index_scale_dtype='e8m0',index_scale_block=32,
+                             index_queries_per_pe_window=query_window)
+    if scope == 'immutable_prefix_tiles' and w.h.get('index_keep_prefix_tile'):
+        # The native Cube chain retains one N64 key tile for up to eight queries.
+        # Each query still loads its own M32×K128 operand for each key tile.
+        key_loads = ceil(rows/query_window)
+        key_bytes = key_loads*n*key_stride
+        query_bytes = rows*HEADS*key_stride*(n//TILE)
+        if w.h.get('index_keep_query_pairs'):
+            window = MX_QUERY_KEY_WINDOW if mx else QUERY_KEY_WINDOW
+            query_loads = ceil(count/(window*TILE))
+            retained = rows*HEADS*key_stride*query_loads*len(MAIN)
+            cellreg = (query_window*HEADS*key_stride+window*TILE*key_stride
+                       +window*query_window*SCORE_BYTES)
+            assert cellreg<=CELLREG_PER_PE_BYTES
+            w.index_score_bytes['retained_query_sram_saved'] += query_bytes-retained
+            query_bytes = retained
+            operand_reads.update(index_query_loads=query_loads,index_query_key_window=window,
+                                 index_query_cellreg_bytes=cellreg)
+        traffic = key_bytes + query_bytes
+        operand_reads.update(index_key_loads_per_tile=key_loads,
+                             index_key_bytes_per_core=key_bytes//len(MAIN),
+                             index_query_bytes_per_core=query_bytes//len(MAIN))
+    if scope=='private_tail_tiles' and 'query_mx' in layout['bank_fields']:
+        traffic += rows*HEADS*HEAD_DIM*2*(n//TILE)
+    return w.stage(card,'index.score',deps,2*rows*HEADS*HEAD_DIM*n,traffic,
+                   unit='Cube',dtype='mxfp8' if mx else 'bf16',cores=MAIN,shape=[rows,HEADS,HEAD_DIM,n],
+                   cube_flops_per_cycle=peak,cube_launches=cube_launches,
+                   output_bytes=rows*n*4,index_score_scope=scope,index_key_first_per_core=first,
+                   index_key_count_per_core=count,staging_output_offset_bytes=offset+first*4,
+                   score_row_stride_bytes=stride,**operand_reads)
+
+
+def distribute_mx_query(w, card, layer, rows, query, layout):
+    """Rotate and FP4-quantize projection shards, then distribute same-value MX operands."""
+    s = w.s
+    region = layout['bank_fields']['query_mx']
+    bank_base = s.context['attention_buffer_bank']*w.attention_layout['bank_stride_bytes']
+    offset = bank_base+region['offset']
+    total = rows*HEADS*MX_KEY_BYTES
+    assert total<=region['valid_bytes']
+    shards = [(entry['core'],entry['columns']) for entry in w.weights[f'{layer}.index_q']['shards']
+              if entry['columns']]
+    root = shards[0][0]
+    parts, sizes = [], []
+    for _, tiles in shards:
+        assert all(start%TILE==0 and valid==pad==TILE for start,valid,pad in tiles)
+        elements = rows*TILE*len(tiles)
+        rotated = rows*TILE*sum(start%HEAD_DIM==TILE for start,_,_ in tiles)
+        # Estimate absmax, scale, normalization, clipping and casts. RoPE
+        # adds real/imaginary multiply-add and sin/cos reads on its half.
+        parts.append((elements*12+rotated*3,elements*2+rotated*2))
+        sizes.append(elements+elements//32)
+    assert sum(sizes)==total
+    prepared = w.stage(card,'index.query_rope_fp4_to_mx',[query],0,0,
+                       cores=tuple(c for c,_ in shards),per_core=parts,outputs=sizes,
+                       staging_output_offset_bytes=offset,quant_block=32,scale_dtype='e8m0',
+                       output_columns_by_lane=[tiles for _,tiles in shards])
+    fragments = [(core,size) for (core,_),size in zip(shards,sizes) if core!=root]
+    reads = [s.memory(card,size,[prepared],'index.mx_query_fragment_read',hbm=False,core=core,
+                      staging_offset_bytes=offset) for core,size in fragments]
+    gathered = s.tree([(router(card,c),router(card,root),size) for c,size in fragments],
+                      [prepared,*reads],'index.mx_query_gather',collective=True)
+    packed = s.memory(card,total-sizes[0],[gathered],'index.mx_query_pack',hbm=False,core=root,
+                      staging_offset_bytes=offset+sizes[0])
+    source = s.memory(card,total,[packed],'index.mx_query_broadcast_read',hbm=False,core=root,
+                      staging_offset_bytes=offset)
+    transfer = s.tree([(router(card,root),router(card,c),total) for c in MAIN if c!=root],
+                      [source],'index.mx_query_broadcast',broadcast=True,collective=True)
+    destinations = [s.memory(card,total,[transfer],'index.mx_query_delivery',hbm=False,core=c,
+                             staging_offset_bytes=offset) for c in MAIN if c!=root]
+    return s.join('index.mx_queries_visible',[source,*destinations])
+
+
+def decode_mx_query_tail(w, card, rows, query, layout):
+    s = w.s
+    offset = (s.context['attention_buffer_bank']*w.attention_layout['bank_stride_bytes']
+              +layout['bank_fields']['query']['offset'])
+    elements = rows*HEADS*HEAD_DIM*len(MAIN)
+    return w.stage(card,'index.query_mx_to_bf16',[query],elements*4,rows*HEADS*MX_KEY_BYTES*len(MAIN),
+                   cores=MAIN,output_bytes=elements*2,staging_output_offset_bytes=offset)
 
 
 def distribute_query(w, card, layer, rows, query, weights):

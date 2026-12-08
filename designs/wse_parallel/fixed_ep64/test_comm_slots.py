@@ -20,3 +20,22 @@ class Slots(unittest.TestCase):
     def test_overflow(self):
         q=CommSlots(16,1000000)
         with self.assertRaises(AssertionError):q.check(q.stride+1)
+
+    def test_protected_slots_remain_available_after_early_returns(self):
+        q = CommSlots(8,1_000_000)
+        auxiliary = 7,32
+        ordinary = 7,0
+        with q.reserve_first_half((32,)):
+            for slot in range(4,8):
+                self.assertIsNone(q.get(auxiliary))
+                self.assertEqual(q.selected[auxiliary],slot)
+                q[auxiliary] = Done(slot,100+slot)
+            self.assertEqual(q.next_release_tick(auxiliary),104)
+            self.assertIsNone(q.get(ordinary))
+            self.assertEqual(q.selected[ordinary],0)
+            q[ordinary] = Done(8,110)
+        self.assertEqual(q.next_release_tick(auxiliary),0)
+        self.assertIsNone(q.get(auxiliary))
+        self.assertEqual(q.selected[auxiliary],0)
+        q[auxiliary] = Done(9,10)
+        self.assertEqual(q.summary()['slots'],8)

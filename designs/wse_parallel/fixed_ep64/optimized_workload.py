@@ -4,11 +4,16 @@ from collections import Counter
 from .workload import Workload as BaseWorkload
 from .weight_cache import WeightCacheMixin
 from .gemm_pipeline import GemmPipelineMixin, optimized_bank_layout
-from .attention_dataflow import (row_partitions, projection_exchange, attention_bank_layout,
+from .attention_dataflow import (row_partitions, projection_exchange, output_exchange, attention_bank_layout,
                                  full_scan_index_layout, swa_verification_layout)
 from .mapping import GROUPS, MAIN, AUX
+from .mhc_normalization import allocate_branch_scratch, allocate_coefficients
 from .attention_reductions import INDEX_TOP_K, hierarchical_index_merge, sharded_output_projection, wo_b_spool_layout
-from .index_score import tiled_index_scores
+from .index_score import TILE as INDEX_SCORE_TILE
+from .index_score import (decode_mx_query_tail, distribute_mx_query, prefetch_immutable_prefix,
+                          score_index_span, shard_panels, tiled_index_scores)
+from .compression_projection import compression_split_enabled, split_compression_projections
+from .selected_kv_cache import PREFIX_BYTES, CachedSelection
 from comparison.topology import router
 from comparison.scheduler import split
 
@@ -21,18 +26,53 @@ class OptimizedWorkload(WeightCacheMixin, GemmPipelineMixin, BaseWorkload):
         self.init_weight_cache()
         self.pipeline_layout=optimized_bank_layout(self.h['core_staging_bytes'])
         self.attention_layout=attention_bank_layout(self.pipeline_layout['bank_stride_bytes'])
+        if self.h.get('mhc_distributed_norm'):
+            self.mhc_coefficient_layout = allocate_coefficients(self)
+            self.memory['mhc_coefficients'] = self.mhc_coefficient_layout
+        if self.h.get('mhc_carried_mix'):
+            if not (self.h.get('mhc_distributed_norm') and self.h.get('mhc_split_k')
+                    and self.h.get('combine_tile_rows')==32):
+                raise ValueError('carried mHC requires distributed coefficients and 32-row combine groups')
+            self.mhc_overlap_scratch = allocate_branch_scratch(self)
+            self.memory['mhc_overlap_scratch'] = self.mhc_overlap_scratch
+            self.mhc_wave_coefficients = {}
+            self.mhc_projection_release = {}
         self.attention_layout['workspace_policy']='index layers one wave uses 4MB; other layers two 2MB mHC workspaces (1.31MB residual each)'
         self.full_scan_layouts={}
+        self.prefetched_index_prefix = {}
         if self.h.get('index_full_scan_two_banks',False):
             if not self.h.get('index_prefix_merge',False):
                 raise ValueError('two index waves require shared-prefix placement')
             self.attention_layout['workspace_policy']='two indexed waves at full-scan sources, layer-local shared prefix'
         self.hierarchical_index = self.h.get('index_hierarchical_topk', False)
         self.index_score_bytes = Counter()
+        self.selected_kv_cache = None
+        if self.h.get('index_reuse_private_history') and (
+                not self.h.get('index_full_scan_two_banks') or not self.h.get('index_prefix_merge')
+                or self.h.get('index_score_keys')):
+            raise ValueError('private index history reuse requires the banked aggregate shared-prefix index path')
         if self.h.get('index_score_keys') and (not self.hierarchical_index or 'ssm_vector' not in self.h):
             raise ValueError('tiled index score requires banked hierarchical index and calibrated Vec casts')
+        if self.h.get('index_prefetch_immutable') and (
+                not self.h.get('index_full_scan_two_banks') or self.h.get('index_score_keys')):
+            raise ValueError('immutable prefix prefetch requires the banked aggregate index path')
+        if self.h.get('index_early_prefix_score') and (
+                not self.h.get('index_prefetch_immutable') or not self.h.get('index_query_overlap_compression')):
+            raise ValueError('early prefix scoring requires prefix prefetch and query/compression overlap')
+        if self.h.get('index_private_keys_from_append') and not (
+                self.h.get('index_prefetch_immutable') and self.h.get('index_query_overlap_compression')
+                and self.h.get('index_reuse_private_history')):
+            raise ValueError('independent private index keys require banked prefix and per-request history')
+        if self.h.get('index_mx_prefix') and (
+                not self.h.get('index_keep_query_pairs') or self.h.get('ssm_vector',{}).get('pes')!=4
+                or self.h.get('index_mx_query_window',4) not in (4,8)):
+            raise ValueError('MX prefix scoring requires the retained-query path and the four-PE configuration')
         self.swa_reuse = bool(self.h.get('swa_verify_reuse'))
         self.swa_reuse_stats = Counter()
+        if self.h.get('swa_prefetch_history') and not self.swa_reuse:
+            raise ValueError('SWA prefetch requires request-local history reuse')
+        if self.h.get('attention_stream_kv_queries') and not self.h.get('swa_prefetch_history'):
+            raise ValueError('per-query KV streaming requires the split history buffer')
         if self.swa_reuse and (self.h.get('hbm_connection_model') != 'direct_per_core_sram' or 'ssm_vector' not in self.h):
             raise ValueError('SWA verification reuse requires direct HBM and Vector calibration')
         self.wo_b_layout = None
@@ -77,6 +117,8 @@ class OptimizedWorkload(WeightCacheMixin, GemmPipelineMixin, BaseWorkload):
             result['index_full_scan_layouts']=self.full_scan_layouts
         if self.index_score_bytes:
             result['index_score_bytes']=dict(self.index_score_bytes)
+        if self.selected_kv_cache:
+            result['selected_kv_cache_stats']=dict(self.selected_kv_cache.stats)
         result['weight_cache_stats']=self.weight_cache_stats
         result['gemm_pipeline_stats']=getattr(self,'gemm_pipeline_stats',{})
         result['network_schedule']='original_shared_tree_calendar'
@@ -88,6 +130,79 @@ class OptimizedWorkload(WeightCacheMixin, GemmPipelineMixin, BaseWorkload):
 
     def release_attention_bank(self,card,layer,draft,first,rows,visible):
         return visible
+
+    def attention_row_multicast(self, card, cores, rows, bank, available):
+        """Give each Wo_a column shard all output rows directly from their owners."""
+        s = self.s
+        row_bytes = 4096*2
+        fields = self.attention_layout['fields']
+        bank_base = bank*self.attention_layout['bank_stride_bytes']
+        source = fields['head_output_fp32']
+        target = fields['projection_input_bf16']
+        assert rows*row_bytes <= target['bytes']
+        parts = row_partitions(rows,len(cores))
+        local = {p['lane']:p['rows']*row_bytes for p in parts}
+        assert max(local.values()) <= source['bytes']
+        data_ready = {lane:s.memory(card,size,[available],'attention.row_multicast_source_read',
+                                   hbm=False,core=cores[lane],staging_offset_bytes=bank_base+source['offset'])
+                      for lane,size in local.items()}
+        if self.h.get('attention_shifted_row_multicast'):
+            targets = tuple(router(card,core) for core in cores)
+            issue = sorted(local,key=lambda lane:(data_ready[lane].end,lane))
+            moved = s.join('attention.row_multicast_all_sources',[
+                s.shifted_collective_broadcast(targets[lane],targets,local[lane],[data_ready[lane]],
+                                               'attention.row_multicast')
+                for lane in issue])
+        else:
+            moved = s.tree([(router(card,cores[src]),router(card,cores[dst]),size)
+                            for src,dst,size in output_exchange(rows,lanes=len(cores))],
+                           data_ready.values(),'attention.row_multicast',broadcast=True,
+                           collective=True,distinct_sources=True)
+        field_base = bank_base+target['offset']
+        visible = [s.memory(card,rows*row_bytes,[moved],'attention.row_multicast_projection_write',
+                            hbm=False,core=core,staging_offset_bytes=field_base,
+                            row_first=0,row_count=rows,local_bytes=local.get(lane,0))
+                   for lane,core in enumerate(cores)]
+        return s.join('attention.row_multicast_visible',visible)
+
+    def compression_gate_handoff(self, card, bank, rows, ready):
+        """Place FP32 gate columns beside their matching compression columns."""
+        s = self.s
+        size = rows*64*4
+        field = self.attention_layout['fields']['projection_input_bf16']
+        if size > field['bytes']:
+            raise ValueError('compression gate columns exceed bank scratch')
+        address = bank*self.attention_layout['bank_stride_bytes'] + field['offset']
+        sources, targets = GROUPS[0][8:], GROUPS[0][:8]
+        reads = [s.memory(card,size,[ready],'kv.compression_gate_shard_read',hbm=False,core=core)
+                 for core in sources]
+        moved = s.tree([(router(card,a),router(card,b),size) for a,b in zip(sources,targets)],
+                       reads,'kv.compression_gate_shards')
+        written = [s.memory(card,size,[moved],'kv.compression_gate_shard_write',hbm=False,core=core,
+                            staging_offset_bytes=address) for core in targets]
+        return s.join('kv.compression_gate_shards_visible',written)
+
+    def unpack_attention_kv(self, card, cores, selected, swa_rows, deps, **meta):
+        return self.stage(card,'attention.kv_unpack_scale',deps,0,0,cores=cores,
+                          per_core=[((kv+swa)*512*4,kv*288+swa*528) for kv,swa in zip(selected,swa_rows)],
+                          outputs=[(kv+swa)*512*2 for kv,swa in zip(selected,swa_rows)],
+                          kv_formats=[(kv*512,swa*512) for kv,swa in zip(selected,swa_rows)]
+                          if 'ssm_vector' in self.h else None,converted_dtype='bf16',**meta)
+
+    def index_source_layout(self, layer):
+        ratio = self.m['compress_ratios'][layer]
+        positions = 131072//ratio
+        prefetch = bool(self.h.get('index_prefetch_immutable'))
+        return full_scan_index_layout(
+            self.attention_layout,self.h['core_workspace_bytes'],positions,126976//ratio,
+            tiled_score=bool(self.h.get('index_score_keys')) and ratio==2,
+            packed_prefix_staging=prefetch,mx_prefix=prefetch and ratio==2 and self.h.get('index_mx_prefix',False),
+            implicit_positions=bool(self.h.get('index_implicit_positions')) and positions==len(MAIN)*INDEX_TOP_K)
+
+    def decode_private_index_keys(self, card, positions, loaded):
+        return self.stage(card,'index.query_key_dequant',[loaded],
+                          positions*128*2,positions*68,cores=MAIN,
+                          output_bytes=positions*256,index_key_scope='private')
 
     def attention(self,card,dep,layer,q,draft):
         # Fixed M32 stream keeps complete broadcasts and quantized working sets
@@ -101,45 +216,151 @@ class OptimizedWorkload(WeightCacheMixin, GemmPipelineMixin, BaseWorkload):
         prefix_ready=None
         # Attention and MoE reuse the SAME two staging banks on each core.
         prior=[d for (c,g),bank in self.expert_banks.items() if c==card for d in bank if d is not None]
-        initial=s.join('attention.phase_acquire',[dep,*prior])
+        owner_waves = self.decode_input_waves(card,dep,layer) if not draft else ()
+        order = list(range(0,q,32))
+        phase_dep = dep
+        if owner_waves:
+            assert len(owner_waves)==len(order)
+            order.sort(key=lambda first:(owner_waves[first//32].end,first))
+            phase_dep = owner_waves[order[0]//32]
+        initial=s.join('attention.phase_acquire',[phase_dep,*prior])
+        prefetch_prefix = two_index_banks and self.h.get('index_prefetch_immutable')
+        mx_prefix = False
+        if prefetch_prefix:
+            ratio=self.m['compress_ratios'][layer]
+            mx_prefix = ratio==2 and self.h.get('index_mx_prefix',False)
+            prefix=126976//ratio
+            if layer not in self.full_scan_layouts:
+                self.full_scan_layouts[layer] = self.index_source_layout(layer)
+            prefix_ready = self.prefetched_index_prefix.pop((self.iteration,card,layer),None)
+            if prefix_ready is None:
+                prefix_ready = prefetch_immutable_prefix(self,card,prefix,initial,self.full_scan_layouts[layer])
+            prefix_tail_ready = prefix_ready
+            if mx_prefix:
+                prefix_ready,prefix_tail_ready = prefix_ready
         banks=[initial,initial]
-        for first in range(0,q,32):
+        if self.h.get('engram_wave_handoff') and not draft:
+            held = self.engram_bank_holds.pop((card,layer),None)
+            if held is not None:
+                banks[0] = s.join('attention.engram_staging_released',[initial,held])
+        for first in order:
             rows=min(32,q-first);s.context['query_tile']=first//32
             serial_index=(not draft and layer in (2,8,14,20,24,28,32,36) and not two_index_banks)
             bank=0 if serial_index else (first//32)%2
+            fixed_bank = bank
+            if owner_waves and not serial_index and self.h.get('decode_layer_wave_ready_bank'):
+                ready = owner_waves[first//32].end
+                bank = min(range(2),key=lambda i:(max(ready,banks[i].end),i!=fixed_bank))
             s.context['attention_buffer_bank']=bank
-            pre=self.mhc(card,banks[bank],rows,'mHC.attn_pre')
+            acquired = banks[bank]
+            if owner_waves:
+                residual = owner_waves[first//32]
+                acquired = s.join('attention.decode_residual_ready',[residual,acquired])
+                self.decode_wave_profile.append(dict(card=card,layer=layer,first=first,rows=rows,bank=bank,
+                    iteration=self.iteration,residual_tick=residual.end,residual_event_id=residual.id,
+                    acquire_tick=acquired.end,acquire_event_id=acquired.id,owner_complete_tick=dep.end,
+                    fixed_bank=fixed_bank,fixed_bank_acquire_tick=max(residual.end,banks[fixed_bank].end)))
+                self.pipeline_stats['decode_attention_waves'] += 1
+                self.pipeline_stats['decode_waves_before_owner_complete'] += acquired.end<dep.end
+            ratio=self.m['compress_ratios'][layer] if not draft else 0
+            parts=row_partitions(rows)
+            local_rows={p['lane']:p['rows'] for p in parts}
+            reuse_swa = self.swa_reuse and not draft and q%4==0
+            prefetch_swa = reuse_swa and ratio and self.h.get('swa_prefetch_history')
+            stream_kv_queries = prefetch_swa and two_index_banks and self.h.get('attention_stream_kv_queries')
+            if reuse_swa:
+                reuse_layout = {p['lane']:swa_verification_layout(p,first) for p in parts}
+                old_rows = {lane:sum(r[2] for r in origins) for lane,origins in reuse_layout.items()}
+                fresh_rows = {lane:4*len(origins) for lane,origins in reuse_layout.items()}
+            if prefetch_swa:
+                fields = self.attention_layout['fields']
+                offset = bank*self.attention_layout['bank_stride_bytes']
+                packed_base = offset+fields['kv_packed']['offset']
+                widened_base = offset+fields['kv_bf16']['offset']
+                history_capacity = self.attention_layout['max_queries_per_lane']*128
+                history_delivery = [s.direct_read(
+                    card,[(cores[lane],count*528) for lane,count in old_rows.items()],[acquired],
+                    'attention.swa_history_prefetch',group_id=g,staging_offset_bytes=packed_base)
+                    for g,cores in enumerate(GROUPS)]
+                history_visible = [self.unpack_attention_kv(
+                    card,cores,[0]*16,[old_rows.get(i,0) for i in range(16)],[history_delivery[g]],
+                    kv_scope='swa_history',staging_output_offset_bytes=widened_base)
+                    for g,cores in enumerate(GROUPS)]
+            if owner_waves:
+                s.context['decode_input_wave'] = True
+            pre=self.mhc(card,acquired,rows,'mHC.attn_pre')
+            s.context.pop('decode_input_wave',None)
             qa=self.gemm(card,'attention.q_a',f'{layer}.q_a',rows,[pre])
             qa=self.collective(card,qa,rows*1280*2,'attention.q_a_allgather',MAIN)
             kv=self.gemm(card,'attention.kv',f'{layer}.kv',rows,[pre])
             kv=self.stage(card,'attention.kv_norm_rope_quant',[kv],rows*512*14,rows*512*8,cores=GROUPS[0])
-            ratio=self.m['compress_ratios'][layer] if not draft else 0
             if not draft and layer in (2,8,14,20):
-                comp=self.gemm(card,'kv.compression',f'{layer}.compress',rows,[pre])
-                if ratio==2:
-                    gate=self.gemm(card,'kv.compression_gate',f'{layer}.compress_gate',rows,[pre])
-                    comp=self.stage(card,'kv.pool_norm_quant',[comp,gate],rows*512*24,rows*512*12,cores=GROUPS[0])
+                if compression_split_enabled(self.h,self.m,layer):
+                    comp,gate=split_compression_projections(self,card,layer,rows,pre)
+                    comp=self.stage(card,'kv.pool_norm_quant',[comp,gate],rows*512*24,rows*512*12,
+                                    cores=GROUPS[0][:8])
+                else:
+                    split_gate=ratio==2 and self.h.get('kv_split_compression_gate',False)
+                    result_bytes=4 if split_gate else None
+                    comp=self.gemm(card,'kv.compression',f'{layer}.compress',rows,[pre],result_bytes=result_bytes)
+                    if ratio==2:
+                        gate=self.gemm(card,'kv.compression_gate',f'{layer}.compress_gate',rows,[pre],
+                                       result_bytes=result_bytes)
+                        if split_gate:
+                            gate=self.compression_gate_handoff(card,bank,rows,gate)
+                        comp=self.stage(card,'kv.pool_norm_quant',[comp,gate],rows*512*24,rows*512*12,
+                                        cores=GROUPS[0])
                 comp=self.gemm(card,'index.key_projection',f'{layer}.index_k',rows//ratio,[comp])
                 self.state[card,layer]=self.hbm_store(card,(rows//ratio)*356,[comp],'kv.packed_append',self.packed_kv_sources(rows//ratio),source_layer=layer,version=self.iteration+1,query_tile=first//32)
                 kv=s.join('kv.append_visible',[kv,self.state[card,layer]])
             if not draft and layer in (2,8,14,20,24,28,32,36):
                 src=max(x for x in (2,8,14,20) if x<=layer);length=131072//(2 if src<20 else 1)
                 if layer>20:length=16384
-                iq=self.gemm(card,'index.query_projection',f'{layer}.index_q',rows,[qa,kv])
+                query_overlap=two_index_banks and self.h.get('index_query_overlap_compression')
+                prefix=min(length,126976//(2 if src<20 else 1)) if layer<=20 else 0
+                private=rows*(length-prefix)
+                if two_index_banks and self.h.get('index_reuse_private_history'):
+                    if first%4 or rows%4:
+                        raise ValueError('private history reuse requires complete four-position requests')
+                    self.index_score_bytes['private_history_rows_saved'] += private*3//4
+                    private//=4
+                private_ready = None
+                if ratio==2 and prefetch_prefix and self.h.get('index_private_keys_from_append'):
+                    append = self.state[card,src]
+                    loaded = self.fetch_to(card,private*68,[append],'index.private_or_candidate_read',MAIN)
+                    private_ready = self.decode_private_index_keys(card,private,loaded)
+                iq=self.gemm(card,'index.query_projection',f'{layer}.index_q',rows,
+                             [qa] if query_overlap else [qa,kv])
                 iw=self.gemm(card,'index.weight_projection',f'{layer}.index_weight',rows,[pre])
                 tiled_score = bool(self.h.get('index_score_keys')) and two_index_banks and ratio==2
                 query = iq
-                prefix=min(length,126976//(2 if src<20 else 1)) if layer<=20 else 0
-                ext=self.fetch_to(card,rows*(length-prefix)*68,[iq,iw],'index.private_or_candidate_read',MAIN)
+                early_score = None
+                if prefetch_prefix and self.h.get('index_early_prefix_score'):
+                    panels = shard_panels(length,prefix)
+                    # A tile straddling the immutable and private ranges
+                    # belongs entirely to the late branch.
+                    early_keys = sum(panels)*INDEX_SCORE_TILE
+                    early_query = iq
+                    if mx_prefix:
+                        early_query = distribute_mx_query(self,card,layer,rows,iq,self.full_scan_layouts[layer])
+                    early_score = score_index_span(self,card,rows,self.full_scan_layouts[layer],length,
+                        0,early_keys,[prefix_ready,early_query,iw],'immutable_prefix_tiles')
+                if private_ready is None:
+                    key_wait=[iq,iw,kv] if query_overlap else [iq,iw]
+                    ext=self.fetch_to(card,private*68,key_wait,'index.private_or_candidate_read',MAIN)
                 if two_index_banks and layer not in self.full_scan_layouts:
-                    self.full_scan_layouts[layer]=full_scan_index_layout(
-                        self.attention_layout,self.h['core_workspace_bytes'],length,prefix,tiled_score=tiled_score)
+                    self.full_scan_layouts[layer]=self.index_source_layout(layer)
                 if two_index_banks and prefix_ready is not None:
                     cache=prefix_ready
                 else:
                     cache=s.tree([(router(card,AUX[i//16]),router(card,c),split(prefix*68,128,i)) for i,c in enumerate(MAIN)],[iq], 'index.prefix_cache_delivery')
-                if reuse_index:
-                    private=rows*(length-prefix)
+                if prefetch_prefix:
+                    if private_ready is None:
+                        private_ready=self.decode_private_index_keys(card,private,ext)
+                    if mx_prefix:
+                        iq = decode_mx_query_tail(self,card,rows,early_query,self.full_scan_layouts[layer])
+                    iq=s.join('index.keys_and_queries_visible',[private_ready,prefix_tail_ready,iq,iw])
+                elif reuse_index:
                     unique=private+(prefix if prefix_ready is None else 0)
                     key_deps=[ext,cache]
                     if prefix_ready is not None and cache is not prefix_ready:
@@ -150,14 +371,17 @@ class OptimizedWorkload(WeightCacheMixin, GemmPipelineMixin, BaseWorkload):
                         prefix_ready=iq
                 else:
                     iq=self.stage(card,'index.query_key_dequant',[ext,cache],rows*length*128*2,rows*length*68,cores=MAIN)
-                if tiled_score:
+                if early_score is not None:
+                    late_score = score_index_span(self,card,rows,self.full_scan_layouts[layer],length,
+                        early_keys,length//len(MAIN)-early_keys,[iq],'private_tail_tiles')
+                    score = s.join('index.score_full_span_visible',[early_score,late_score])
+                elif tiled_score:
                     score = tiled_index_scores(self,card,layer,rows,length,prefix,query,iw,iq)
                 else:
                     score_bytes=rows*length*(256 if reuse_index else 68)
                     score=self.stage(card,'index.score',[iq],2*rows*32*128*length,score_bytes,unit='Cube',dtype='bf16',cores=MAIN,shape=[rows,32,128,length],
                                      output_bytes=rows*length*4 if two_index_banks else None)
-                implicit_positions = (self.h.get('index_implicit_positions', False) and two_index_banks
-                                      and length == len(MAIN)*INDEX_TOP_K)
+                implicit_positions = two_index_banks and self.full_scan_layouts[layer]['implicit_positions']
                 if implicit_positions:
                     size = rows*length*4
                     local = score
@@ -182,20 +406,38 @@ class OptimizedWorkload(WeightCacheMixin, GemmPipelineMixin, BaseWorkload):
                     chosen=self.stage(card,'index.candidate_merge_topk',[merge],rows*128*512*12,size,cores=merge_cores)
                 self.state[card,'index',first]=chosen
             selected=512 if ratio else 0
+            cache = self.selected_kv_cache if prefetch_swa and selected else None
+            version = cache.version(self.iteration,layer,first) if cache else None
+            slots = {}
+            if version:
+                for g in cache.groups:
+                    tag = (card,first,g)
+                    old = cache.entries.get(tag)
+                    hit = old is not None and old.version==version
+                    if hit or layer==version[1]:
+                        slots[g] = (tag,old,hit)
             selectdep=self.state.get((card,'index',first),kv)
             # All eight head groups consume the SAME card-level HBM budget.
             # The selected connection policy supplies each row-owner SRAM.
             amount=rows*(selected*288+128*528)
             read_deps=[kv,selectdep]
-            parts=row_partitions(rows)
-            reuse_swa = self.swa_reuse and not draft and q%4==0
+            shared_selected = {}
+            if (self.h.get('attention_share_selected_kv_on_die') and version
+                    and layer==version[1]):
+                selected_start = packed_base+history_capacity*528
+                for g in range(0,len(GROUPS),2):
+                    if g in slots and g+1 in slots and not slots[g][2] and not slots[g+1][2]:
+                        shared_selected.update(cache.fill_die_pair(
+                            self,card,g,first,parts,version,slots,read_deps,selected_start))
             if reuse_swa:
-                reuse_layout = {p['lane']:swa_verification_layout(p,first) for p in parts}
-                old_rows = {lane:sum(r[2] for r in origins) for lane,origins in reuse_layout.items()}
-                fresh_rows = {lane:4*len(origins) for lane,origins in reuse_layout.items()}
-                deliveries = [s.direct_read(card,[(cores[p['lane']],p['rows']*selected*288+old_rows[p['lane']]*528)
+                delivery_meta = (dict(staging_offset_bytes=packed_base+history_capacity*528)
+                                 if prefetch_swa else {})
+                deliveries = [None if (g in shared_selected or g in slots and slots[g][2]) else
+                              s.direct_read(card,[(cores[p['lane']],p['rows']*selected*288+
+                                                   (0 if prefetch_swa else old_rows[p['lane']]*528))
                                                    for p in parts],read_deps,'attention.kv_working_set_read',
-                                                   target_die=cores[0]//34,group_id=g,placement='request_local_swa_snapshot')
+                                                   target_die=cores[0]//34,group_id=g,
+                                                   placement='request_local_swa_snapshot',**delivery_meta)
                               for g,cores in enumerate(GROUPS)]
                 self.swa_reuse_stats['history_rows'] += len(GROUPS)*sum(old_rows.values())
                 self.swa_reuse_stats['current_rows'] += len(GROUPS)*sum(fresh_rows.values())
@@ -205,7 +447,8 @@ class OptimizedWorkload(WeightCacheMixin, GemmPipelineMixin, BaseWorkload):
                 deliveries = None
             # The old ring must be consumed before appending the verification
             # positions. Current projected KV also flows directly to the lanes.
-            swa=self.hbm_store(card,rows*528,[kv,*(deliveries or [])],'attention.swa_append',
+            ring_reads = history_delivery if prefetch_swa else deliveries or []
+            swa=self.hbm_store(card,rows*528,[kv,*ring_reads],'attention.swa_append',
                                self.swa_sources(rows),ring_size=128,query_tile=first//32)
             group_outputs=[]
             for g,cores in enumerate(GROUPS):
@@ -214,44 +457,125 @@ class OptimizedWorkload(WeightCacheMixin, GemmPipelineMixin, BaseWorkload):
                 query=s.tree([(router(card,cores[a]),router(card,cores[b]),n) for a,b,n in projection_exchange(rows)],
                              [query],'attention.query_column_to_row',collective=True)
                 delivery=deliveries[g] if reuse_swa else self.attention_working_set(card,amount,read_deps,cores,g,parts=parts)
-                local_rows={p['lane']:p['rows'] for p in parts}
                 pos=128+selected+(3 if draft else 4)
                 current_rows = fresh_rows if reuse_swa else {i:n*(3 if draft else 4) for i,n in local_rows.items()}
                 swa_rows = {i:old_rows[i]+current_rows[i] for i in local_rows} if reuse_swa else {
                     i:128*n+current_rows[i] for i,n in local_rows.items()}
-                dqparts=[((local_rows.get(i,0)*selected+swa_rows.get(i,0))*512*4,
-                          local_rows.get(i,0)*selected*288+swa_rows.get(i,0)*528) for i in range(16)]
                 current=s.tree([(router(card,GROUPS[0][a]),router(card,cores[p['lane']]),current_rows[p['lane']]*66)
                                 for p in parts for a in range(8)],[kv],'attention.current_kv_rows')
-                dq=self.stage(card,'attention.kv_unpack_scale',[delivery,current],0,0,cores=cores,per_core=dqparts,
-                              outputs=[(local_rows.get(i,0)*selected+swa_rows.get(i,0))*512*2 for i in range(16)],
-                              kv_formats=[(local_rows.get(i,0)*selected*512,
-                                           swa_rows.get(i,0)*512) for i in range(16)]
-                              if 'ssm_vector' in self.h else None,converted_dtype='bf16')
+                ordered_selected = [local_rows.get(i,0)*selected for i in range(16)]
+                cached = None
+                if g in slots:
+                    tag,old,hit = slots[g]
+                    prior_reader = [old.final_reader] if old is not None and old.final_reader is not None else []
+                    on_sram = self.unpack_attention_kv(
+                        card,cores,[0]*16,[current_rows.get(i,0) for i in range(16)],[current],
+                        kv_scope='current_for_selected_cache',
+                        staging_output_offset_bytes=widened_base+history_capacity*1024)
+                    if hit:
+                        cached = old
+                        cache.stats['hit_kv_rows'] += rows*selected
+                    elif g in shared_selected:
+                        cached = shared_selected[g]
+                    else:
+                        selected_ready = []
+                        for local_query in range(max(local_rows.values())):
+                            s.context['attention_local_query']=local_query
+                            selected_ready.append(self.unpack_attention_kv(
+                                card,cores,[selected if local_rows.get(i,0)>local_query else 0 for i in range(16)],
+                                [0]*16,[delivery,*prior_reader],
+                                kv_scope='selected_kv_cache_fill',selected_kv_version=version,
+                                staging_selected_offset_bytes=packed_base+history_capacity*528+local_query*selected*288,
+                                staging_output_offsets=cache.offsets(cores,first,local_query)))
+                        cached = CachedSelection(version,tuple(selected_ready))
+                        cache.entries[tag] = cached
+                        cache.stats['fill_kv_rows'] += rows*selected
+                elif stream_kv_queries:
+                    # The first query's slot includes the new SWA rows shared
+                    # by the queries on each lane. The remaining selected rows
+                    # have their own packed and widened storage.
+                    current_capacity = self.attention_layout['max_queries_per_lane']*4
+                    if (history_capacity+current_capacity+selected*max(local_rows.values()))*1024 > fields['kv_bf16']['bytes']:
+                        raise ValueError('per-query KV buffers exceed the attention bank')
+                    selected_visible = []
+                    for local_query in range(max(local_rows.values())):
+                        s.context['attention_local_query']=local_query
+                        start = 0 if local_query == 0 else current_capacity+local_query*selected
+                        late = self.unpack_attention_kv(
+                            card,cores,[selected if local_rows.get(i,0)>local_query else 0 for i in range(16)],
+                            [current_rows.get(i,0) if local_query == 0 else 0 for i in range(16)],
+                            [delivery] if local_query else [delivery,current],
+                            kv_scope='selected_query_and_shared_current' if local_query == 0 else 'selected_query',
+                            staging_selected_offset_bytes=packed_base+history_capacity*528+local_query*selected*288,
+                            staging_output_offset_bytes=widened_base+(history_capacity+start)*1024)
+                        selected_visible.append(late)
+                elif prefetch_swa:
+                    late = self.unpack_attention_kv(
+                        card,cores,ordered_selected,[current_rows.get(i,0) for i in range(16)],
+                        [delivery,current],kv_scope='selected_and_current',
+                        staging_output_offset_bytes=widened_base+history_capacity*512*2)
+                    dq = s.join('attention.swa_and_selected_visible',[history_visible[g],late])
+                else:
+                    dq = self.unpack_attention_kv(card,cores,ordered_selected,[swa_rows.get(i,0) for i in range(16)],
+                                                  [delivery,current])
                 outputs=[]
                 # Each query has distinct KV: issue independent M8 (heads)
                 # kernels, not a flattened M16/M32 matmul sharing one K matrix.
                 for local_query in range(max(local_rows.values())):
                     active=[local_rows.get(i,0)>local_query for i in range(16)]
                     s.context['attention_local_query']=local_query
+                    cache_meta = {}
+                    if cached:
+                        # The first 128 positions live in the SWA workspace.
+                        # Place the four current verification positions just
+                        # before the retained selected rows. The next N64 or
+                        # K128 tile can now read one contiguous ordered span.
+                        waits = [history_visible[g],on_sram,cached.visible[local_query]]
+                        offsets = cache.offsets(cores,first,local_query)
+                        copies = []
+                        for core,yes in zip(cores,active):
+                            if not yes:
+                                continue
+                            read = s.memory(card,PREFIX_BYTES,[on_sram],'attention.kv_cache_prefix_read',
+                                            hbm=False,core=core,selected_kv_version=version)
+                            copies.append(s.memory(card,PREFIX_BYTES,[read,*prior_reader],
+                                                   'attention.kv_cache_prefix_write',hbm=False,core=core,
+                                                   staging_offset_bytes=offsets[core]-PREFIX_BYTES,
+                                                   selected_kv_version=version))
+                        cache.stats['prefix_copy_bytes'] += len(copies)*PREFIX_BYTES
+                        dq = s.join('attention.selected_kv_cache_visible',
+                                    [*waits,*copies])
+                        cache_meta = dict(selected_kv_version=version,
+                                          selected_kv_sram_offsets=offsets)
+                    elif stream_kv_queries:
+                        # Query 0's write also makes the shared current KV visible.
+                        dq = s.join('attention.swa_and_selected_visible',[history_visible[g],*selected_visible[:local_query+1]])
                     qkparts=[(2*8*512*(math.ceil(pos/64)*64),pos*512*2+8*512*2+8*pos*4) if yes else (0,0) for yes in active]
-                    qk=self.stage(card,'attention.qk',[query,dq,swa],0,0,unit='Cube',dtype='bf16',cores=cores,per_core=qkparts,
-                                  outputs=[8*pos*4 if yes else 0 for yes in active],shape=[8,pos,512])
+                    qk=self.stage(card,'attention.qk',[query,dq] if prefetch_swa else [query,dq,swa],
+                                  0,0,unit='Cube',dtype='bf16',cores=cores,per_core=qkparts,
+                                  outputs=[8*pos*4 if yes else 0 for yes in active],shape=[8,pos,512],
+                                  **cache_meta)
                     soft=self.stage(card,'attention.softmax',[qk],0,0,cores=cores,
                                     per_core=[(8*pos*12,8*pos*4) if yes else (0,0) for yes in active],outputs=[8*pos*2 if yes else 0 for yes in active])
                     av=self.stage(card,'attention.av',[soft],0,0,unit='Cube',dtype='bf16',cores=cores,
                                   per_core=[(2*8*512*(math.ceil(pos/128)*128),pos*512*2+8*pos*2+8*512*4) if yes else (0,0) for yes in active],
-                                  outputs=[8*512*4 if yes else 0 for yes in active],shape=[8,512,pos])
+                                  outputs=[8*512*4 if yes else 0 for yes in active],shape=[8,512,pos],
+                                  **cache_meta)
+                    if cached and (cached.final_reader is None or av.end>cached.final_reader.end):
+                        cached.final_reader = av
                     av=self.stage(card,'attention.av_k_reduce',[av],0,0,cores=cores,
                                   per_core=[(8*512*(math.ceil(pos/128)-1),8*512*8) if yes else (0,0) for yes in active],
                                   outputs=[8*512*2 if yes else 0 for yes in active])
                     outputs.append(av)
                 s.context.pop('attention_local_query',None)
                 av=s.join('attention.row_outputs',outputs)
-                gathered=s.tree([(router(card,cores[p['lane']]),router(card,cores[0]),p['rows']*4096*2) for p in parts],
-                                [av],'attention.row_output_gather',collective=True)
-                av=s.tree([(router(card,cores[0]),router(card,c),rows*4096*2) for c in cores],
-                          [gathered],'attention.row_output_broadcast',broadcast=True,collective=True)
+                if self.h.get('attention_row_multicast'):
+                    av=self.attention_row_multicast(card,cores,rows,bank,av)
+                else:
+                    gathered=s.tree([(router(card,cores[p['lane']]),router(card,cores[0]),p['rows']*4096*2) for p in parts],
+                                    [av],'attention.row_output_gather',collective=True)
+                    av=s.tree([(router(card,cores[0]),router(card,c),rows*4096*2) for c in cores],
+                              [gathered],'attention.row_output_broadcast',broadcast=True,collective=True)
                 group_outputs.append(self.gemm(card,'attention.wo_a',f'{layer}.wo_a.{g}',rows,[av]))
             if self.wo_b_layout:
                 out=sharded_output_projection(self,card,layer,rows,group_outputs)
@@ -261,11 +585,13 @@ class OptimizedWorkload(WeightCacheMixin, GemmPipelineMixin, BaseWorkload):
                 out=self.gemm(card,'attention.wo_b',f'{layer}.wo_b',rows,[out])
                 out=self.collective(card,out,rows*5120*2,'attention.hidden_allgather',MAIN)
             chain=self.stage(card,'mHC.attn_post',[out],rows*5120*40,rows*5120*8,cores=MAIN)
+            if prefetch_swa:
+                chain=s.join('attention.output_and_swa_committed',[chain,swa])
             banks[bank]=self.release_attention_bank(card,layer,draft,first,rows,chain)
             chunks.append(chain)
         s.context.pop('query_tile',None)
         s.context.pop('attention_buffer_bank',None)
         done=s.join('attention.query_tiles_complete',chunks)
-        self.record_phase(card,'Attention ready-to-complete',[dep],done)
+        self.record_phase(card,'Attention ready-to-complete',[phase_dep],done)
         return done
 

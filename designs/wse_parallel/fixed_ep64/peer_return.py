@@ -1,11 +1,26 @@
 """Commit peer expert returns to owner HBM, then gather ready token groups."""
 
+from collections import defaultdict, deque
+from dataclasses import dataclass
 from heapq import heapify, heappop, heappush
+from math import ceil
 
+from comparison.scheduler import Done
 from comparison.topology import router
 from .attention_dataflow import full_scan_index_layout
 from .hbm_workload import BF16_HIDDEN_ROW, DirectHBMWorkload
-from .mapping import GROUPS, MAIN, align, columns
+from .mapping import AUX, GROUPS, MAIN, align, columns
+from .network import CARDS_PER_SERVER
+
+RETURN_COLUMN_RUNS = tuple(tuple((first,n) for first,n,_ in lane) for lane in columns(5120))
+
+
+@dataclass(frozen=True, slots=True)
+class ReturnWrite:
+    core: int
+    size: int
+    received: Done
+    info: dict
 
 
 class PeerReturnWorkload(DirectHBMWorkload):
@@ -18,7 +33,23 @@ class PeerReturnWorkload(DirectHBMWorkload):
             raise ValueError('HBM-backed peer returns require streaming and token-group combine')
         if h.get('direct_combine_receive'):
             raise ValueError('select a single MoE return destination layout')
+        if h.get('moe_return_focus_wave') and not h.get('moe_return_ready_wave_priority'):
+            raise ValueError('first-wave focus requires ready-wave return priority')
+        if h.get('moe_return_pair_hbm') and (not h.get('moe_stripe_endpoints')
+                                             or h.get('moe_coalesce_ready_returns')):
+            raise ValueError('HBM return pairing requires striped endpoints and uncoalesced packets')
+        self.return_dual_aux = bool(h.get('moe_return_dual_aux'))
+        if self.return_dual_aux and (not h.get('moe_stripe_endpoints') or
+                any(h.get(flag) for flag in ('moe_return_pair_hbm','moe_return_two_sram_senders'))):
+            raise ValueError('dual AUX return requires striped, single-commit receive endpoints')
+        self.return_two_sram_senders = bool(h.get('moe_return_two_sram_senders'))
+        if self.return_two_sram_senders and (
+                h.get('network_topology')!='server8_mesh_router' or not h.get('moe_return_source_sram')
+                or any(h.get(flag) for flag in ('moe_return_pair_hbm','moe_coalesce_ready_returns'))):
+            raise ValueError('two SRAM senders require the server mesh, retained SRAM output and unpaired returns')
         self.return_burst_payload = h.get('moe_return_burst_payload_bytes',0)
+        self.return_head_gate = bool(h.get('moe_return_head_gate'))
+        self.return_route_flights = {} if self.return_head_gate else None
         if self.return_burst_payload < 0 or self.return_burst_payload % h['payload_flit_bytes']:
             raise ValueError('MoE return bursts must use whole payload flits')
         super().__init__(h, m, batch, capture, scheduling_policy, pipeline_policy)
@@ -31,6 +62,16 @@ class PeerReturnWorkload(DirectHBMWorkload):
                 external = router(0,cores[0])//40*40+39
                 senders.append(min(cores,key=lambda core: len(self.s.route(router(0,core),external))))
             self.return_sender_cores = tuple(senders)
+        self.return_sender_alternates = None
+        if h.get('moe_return_stripe_senders'):
+            if h.get('network_topology') != 'server8_mesh_router':
+                raise ValueError('striped senders require per-Die mesh external ports')
+            alternates = []
+            for cores,primary in zip(GROUPS,self.return_sender_cores):
+                external = router(0,primary)//40*40+39
+                alternates.append(min((core for core in cores if core!=primary),
+                                      key=lambda core:(len(self.s.route(router(0,core),external)),core)))
+            self.return_sender_alternates = tuple(alternates)
         rows_max, routed_top = 256 * 4, 6
         size = align(rows_max * routed_top * BF16_HIDDEN_ROW)
         self.memory['moe_peer_return_spool_bytes'] = size
@@ -43,10 +84,24 @@ class PeerReturnWorkload(DirectHBMWorkload):
             raise ValueError('MoE combine inputs exceed reserved core workspace')
         self.moe_peer_return_stats = dict(peer_rows=0, local_rows=0, peer_chunks=0,
                                          peer_payload_bytes=0, gather_bytes=0, credit_requeues=0)
+        if self.return_dual_aux:
+            self.moe_peer_return_stats.update(alternate_receiver_chunks=0, alternate_receiver_rows=0)
+        if h.get('moe_coalesce_ready_returns'):
+            self.moe_peer_return_stats.update(coalesced_packets=0, coalesced_fragments=0)
+        if h.get('moe_return_pair_hbm'):
+            self.moe_peer_return_stats.update(hbm_commit_pairs=0,hbm_commit_paired_fragments=0,
+                                             hbm_commit_max_extra_ticks=0)
+        if h.get('moe_return_prefetch_before_rx') or h.get('moe_buffered_return_switch') or self.return_head_gate:
+            self.moe_peer_return_stats.update(source_staged_before_receiver=0, prefetch_lead_ticks=0)
+        if self.return_sender_alternates is not None:
+            self.moe_peer_return_stats['alternate_sender_rows'] = 0
         self.owner_offsets = [0] * h['cards']
         self.return_top = 0
         self.return_sram_groups = {}
         self.return_sram_read_release = {}
+        self.return_hbm_read_release = {}
+        self.return_local_read_release = {}
+        self.routed_expert_region = None
         self.return_sram_layout = None
         self.return_sram_index_aliases = set()
         self.return_sram_spill = h.get('moe_return_sram_spill', False)
@@ -59,8 +114,12 @@ class PeerReturnWorkload(DirectHBMWorkload):
             attention = self.attention_layout
             bank_end = attention['bank_required_bytes']
             if h.get('moe_router_bank_tail'):
-                bank_end += max(shard['bytes']//2 for name, weight in self.weights.items()
-                                if name.endswith('.router') for shard in weight['shards'])
+                # Keep the original unsplit N64 reservation when the optional
+                # 40-layer router layout changes, so the return cache is fixed.
+                router_tail = 5120*64*4//2 if h.get('moe_router_split_k') else max(
+                    shard['bytes']//2 for name,weight in self.weights.items()
+                    if name.endswith('.router') for shard in weight['shards'])
+                bank_end += router_tail
             if h.get('index_full_scan_two_banks'):
                 index = full_scan_index_layout(attention, h['core_workspace_bytes'], 65536, 63488)
                 bank_end = max(bank_end, index['bank_need'])
@@ -75,13 +134,24 @@ class PeerReturnWorkload(DirectHBMWorkload):
             self.memory['moe_return_source_sram'] = dict(self.return_sram_layout)
             if h.get('index_full_scan_two_banks'):
                 for layer in (2,8,14,20):
-                    ratio = self.m['compress_ratios'][layer]
-                    index = full_scan_index_layout(attention,h['core_workspace_bytes'],131072//ratio,126976//ratio,
-                                                   tiled_score=bool(h.get('index_score_keys')) and ratio==2)
+                    index = self.index_source_layout(layer)
                     if attention['bank_stride_bytes'] + index['bank_need'] > base:
                         self.return_sram_index_aliases.add(layer)
             self.moe_peer_return_stats.update(sram_output_rows=0, sram_peer_rows=0,
                                               sram_gather_local_bytes=0, sram_gather_noc_bytes=0)
+        if self.return_two_sram_senders:
+            self.return_stripes = []
+            for cores in GROUPS:
+                external = router(0,cores[0])//40*40+39
+                stripes = []
+                for first in (0,8):
+                    lanes = range(first,first+8)
+                    shards = tuple((cores[i],row_bytes[i]) for i in lanes)
+                    root = min((core for core,_ in shards),
+                               key=lambda core: (len(self.s.route(router(0,core),external)),core))
+                    stripes.append((root,shards))
+                self.return_stripes.append(tuple(stripes))
+            self.moe_peer_return_stats.update(two_sender_rows=0,two_sender_chunks=0)
 
     def moe(self, inputs, q, draft):
         self.return_top = 3 if draft else 6
@@ -116,21 +186,28 @@ class PeerReturnWorkload(DirectHBMWorkload):
         return super().expert(card,slot,count,deps,layer,shared,input_jobs,tile_outputs,yield_waves=yield_waves)
 
     def expert_output(self, card, slot, rows, dep, **meta):
+        protect_hbm = self.routed_expert_region is not None or self.decode_wave_layout is not None
+        spool_wait = [dep]
+        if protect_hbm and slot<7:
+            spool_wait.extend((self.return_hbm_read_release.get((card,slot)),
+                               self.return_local_read_release.get(card)))
         group = self.return_sram_groups.get((card, slot))
         if group is None:
-            return super().expert_output(card, slot, rows, dep, **meta)
+            ready = self.s.join('expert.return_hbm_overwrite_ready',spool_wait) if len(spool_wait)>1 else dep
+            return super().expert_output(card, slot, rows, ready, **meta)
         s = self.s
         layout = self.return_sram_layout
         prior = self.return_sram_read_release.get((card, slot))
         overwrite_deps = [prior] if prior is not None else []
         offset = meta['output_row_offset']
         if offset >= layout['rows']:
-            return super().expert_output(card, slot, rows, dep, **meta)
+            available = s.join('expert.return_hbm_overwrite_ready',spool_wait) if len(spool_wait)>1 else dep
+            return super().expert_output(card, slot, rows, available, **meta)
         cached = min(rows, layout['rows']-offset)
         shards = tuple(zip(GROUPS[slot], layout['row_bytes']))
         output = []
         for core, width in shards:
-            address = layout['base'] + offset*width
+            address = self._return_sram_base(core)+offset*width
             copy = dict(meta, physical_slot=slot, staging_offset_bytes=address)
             read = s.memory(card, cached*width, [dep], 'expert.return_sram_tile_read',
                             hbm=False, core=core, **copy)
@@ -145,55 +222,146 @@ class PeerReturnWorkload(DirectHBMWorkload):
             else:
                 hbm_ranges.append((cached,rows-cached))
         for start, n in hbm_ranges:
-            output.append(s.direct_write(card, [(core,n*width) for core,width in shards], [dep],
+            output.append(s.direct_write(card, [(core,n*width) for core,width in shards], spool_wait,
                           'expert.output_spool_write', physical_slot=slot,
                           output_row_offset=offset+start, output_rows=n, placement='N64_column_shards'))
         self.moe_peer_return_stats['sram_output_rows'] += cached
         return s.join('expert.return_sram_visible', output)
 
-    def gather_return_source(self, card, slot, root, rows, deps, info):
+    def _return_sram_base(self, core):
+        if self.routed_expert_region is not None:
+            return self.routed_expert_region['return_base_by_core'][core]
+        return self.return_sram_layout['base']
+
+    def _read_return_hbm(self, dest, slot, send_core, rows, wait, info):
+        done = self.s.direct_read(dest,[(send_core,rows*BF16_HIDDEN_ROW)],wait,
+                                  'moe.peer_return_read',**info)
+        if self.routed_expert_region is not None or self.decode_wave_layout is not None:
+            current = self.return_hbm_read_release.get((dest,slot))
+            if current is None or done.end>current.end:
+                self.return_hbm_read_release[dest,slot] = done
+        return done
+
+    def gather_return_source(self, card, slot, root, rows, deps, info, *, segments=None, shards=None):
         s = self.s
         layout = self.return_sram_layout
-        reads, messages = [], []
-        for core, width in zip(GROUPS[slot], layout['row_bytes']):
-            address = layout['base'] + info['output_row_offset']*width
-            assert address+rows*width <= layout['end']
-            reads.append(s.memory(card, rows*width, deps, 'moe.peer_return_sram_shard_read',
-                                  hbm=False, core=core, staging_offset_bytes=address, **info))
+        reads, messages, packets = [], [], []
+        streaming = self.h.get('moe_return_stream_sram_shards') and segments is None
+        stripe = shards is not None
+        shards = tuple(zip(GROUPS[slot], layout['row_bytes'])) if shards is None else shards
+        nbytes = rows*sum(width for _,width in shards)
+        for core, width in shards:
+            if segments is None:
+                pieces = [(info['output_row_offset'],rows,info)]
+            else:
+                pieces = [(offset,count,dict(info,output_row_offset=offset,output_rows=count,
+                                             slot_data_offset_bytes=byte_offset))
+                          for offset,count,byte_offset in segments]
+            for offset,count,details in pieces:
+                base = self._return_sram_base(core)
+                address = base+offset*width
+                assert address+count*width <= base+(layout['end']-layout['base'])
+                reads.append(s.memory(card, count*width, deps, 'moe.peer_return_sram_shard_read',
+                                      hbm=False, core=core, staging_offset_bytes=address, **details))
+            if streaming:
+                read = reads[-1]
+                packets.append((read.end,core,width,read))
             if core != root:
                 messages.append((router(card,core),router(card,root),rows*width))
-        delivered = s.tree(messages, reads, 'moe.peer_return_sram_gather')
-        staged = s.memory(card, rows*BF16_HIDDEN_ROW, [delivered],
-                          'moe.peer_return_sram_pack', hbm=False, core=root, **info)
+        if streaming:
+            # The existing send slot holds the complete result. Its one SRAM
+            # port accepts disjoint column ranges as their packet tails arrive.
+            target = router(card,root)
+            writes = []
+            for _,core,width,read in sorted(packets,key=lambda item:item[:2]):
+                column_runs = RETURN_COLUMN_RUNS[GROUPS[slot].index(core)]
+                details = dict(info,source_shard_core=core,return_column_runs=column_runs,
+                               return_row_stride_bytes=BF16_HIDDEN_ROW)
+                tail = read if core==root else s.transfer(
+                    router(card,core),target,rows*width,[read],'moe.peer_return_sram_gather',**details)
+                writes.append(s.memory(card,rows*width,[tail],
+                                       'moe.peer_return_sram_pack',hbm=False,core=root,**details))
+            staged = s.join('moe.peer_return_sram_shards_packed',writes)
+            stats = self.moe_peer_return_stats
+            stats['sram_shard_packets'] = stats.get('sram_shard_packets',0)+len(messages)
+        else:
+            delivered = s.tree(messages, reads, 'moe.peer_return_sram_gather')
+            staged = s.memory(card, nbytes, [delivered],
+                              'moe.peer_return_sram_pack', hbm=False, core=root, **info)
         previous = self.return_sram_read_release.get((card, slot))
         if previous is None or staged.end > previous.end:
             self.return_sram_read_release[card, slot] = staged
         gathered = sum(size for _, _, size in messages)
         stats = self.moe_peer_return_stats
-        stats['sram_peer_rows'] += rows
-        stats['sram_gather_local_bytes'] += rows*BF16_HIDDEN_ROW
+        if not stripe:
+            stats['sram_peer_rows'] += rows
+        stats['sram_gather_local_bytes'] += nbytes
         stats['sram_gather_noc_bytes'] += gathered
         return staged
+
+    def return_sender_core(self, owner, slot):
+        if self.return_sender_alternates is not None and (owner+slot)%2:
+            return self.return_sender_alternates[slot]
+        return self.return_sender_cores[slot]
+
+    def return_stripe_receivers(self, dest, slot):
+        first = self._moe_aux_endpoint(dest,slot)
+        return first,AUX[(AUX.index(first)+2)%len(AUX)]
+
+    def return_receiver_core(self, owner, dest, slot, ready):
+        primary = self._moe_aux_endpoint(dest,slot)
+        if not self.return_dual_aux:
+            return primary
+        alternate = primary+1  # Other reserved AUX core on this same Die.
+        primary_ready = self.comm_release.next_release_tick((owner,primary))
+        alternate_ready = self.comm_release.next_release_tick((owner,alternate))
+        return alternate if primary_ready>max(ready,alternate_ready) else primary
+
+    def returns_fit_sram(self, dest, slot, stop):
+        return (self.return_two_sram_senders and (dest,slot) in self.return_sram_groups
+                and stop<=self.return_sram_layout['rows'])
 
     def schedule_ready_returns(self, pending):
         # A new reservation can only postpone the earliest usable slot.
         # Refresh that bound before issue, with IDs breaking timestamp ties.
-        def eligible(ready, owner, dest, slot):
+        def eligible(ready, owner, dest, slot, count=0, meta=None):
             if owner == dest:
                 return ready
-            source = (dest, self.return_sender_cores[slot])
-            receiver = (owner, self._moe_aux_endpoint(dest, slot))
-            return max(ready, self.comm_release.next_release_tick(source),
-                       self.comm_release.next_release_tick(receiver))
+            if (meta is not None and 'source_row_ranges' not in meta
+                    and self.returns_fit_sram(dest,slot,meta['output_row_offset']+count)):
+                endpoints = [(dest,root) for root,_ in self.return_stripes[slot]]
+                endpoints += [(owner,core) for core in self.return_stripe_receivers(dest,slot)]
+                return max(ready,*(self.comm_release.next_release_tick(e) for e in endpoints))
+            source = (dest,self.return_sender_core(owner,slot))
+            available = max(ready,self.comm_release.next_release_tick(source))
+            receiver = self.return_receiver_core(owner,dest,slot,available)
+            rx_ready = self.comm_release.next_release_tick((owner,receiver))
+            if self.return_head_gate and rx_ready>available and dest//CARDS_PER_SERVER!=owner//CARDS_PER_SERVER:
+                endpoints = (router(*source),router(owner,receiver))
+                ahead = self.return_route_flights.get(endpoints)
+                if ahead is None:
+                    hops = self.s.transfer_plan(*endpoints)[0]
+                    ahead = self.return_route_flights[endpoints] = hops[-1][3]+hops[-1][4]
+                rx_ready -= ahead
+            return max(available,rx_ready)
 
-        queue = [(eligible(ready, *key[:3]), ready, key, count, deps, meta)
+        if self.h.get('moe_coalesce_ready_returns'):
+            return self.schedule_coalesced_returns(pending, eligible)
+        if self.h.get('moe_return_pair_hbm'):
+            return self.schedule_paired_return_writes(pending,eligible)
+        layer = self.s.context.get('layer_id',40)
+        if (self.h.get('moe_return_early_wave_priority') and self.decode_wave_layout
+                and 0<=layer<39 and layer+1 not in self.decode_wave_layout['whole_layer_attention']
+                and layer+1 not in self.return_sram_index_aliases):
+            return self.schedule_wave_priority_returns(pending,eligible)
+        queue = [(eligible(ready, *key[:3],count,meta), ready, key, count, deps, meta)
                  for ready, key, count, deps, meta in pending]
         heapify(queue)
         issued = {}
         while queue:
             when, ready, key, count, deps, meta = heappop(queue)
             owner,dest,slot = key[:3]
-            earliest = eligible(ready, owner, dest, slot)
+            earliest = eligible(ready, owner, dest, slot,count,meta)
             if earliest > when:
                 self.moe_peer_return_stats['credit_requeues'] += 1
                 heappush(queue, (earliest, ready, key, count, deps, meta))
@@ -201,7 +369,244 @@ class PeerReturnWorkload(DirectHBMWorkload):
             issued[key] = self.moe_return(dest, slot, owner, count, deps, **meta)
         return issued
 
-    def moe_return(self, dest, slot, owner, count, deps, **meta):
+    def schedule_wave_priority_returns(self, pending, eligible):
+        """Prefer two token groups inside one 4 µs endpoint-ready window."""
+        window = 4*66_000
+        queue = []
+        waves = None
+        focus = self.h.get('moe_return_focus_wave',False)
+        first_waves = {}
+        if self.h.get('moe_return_ready_wave_priority'):
+            # With routes and producer completion estimates available, favor
+            # the waves whose last packet can reach the send/receive queues first.
+            # This predicts priority only; each packet still reserves its slots
+            # and link path with their current availability.
+            score = defaultdict(dict)
+            for ready,key,count,_,meta in pending:
+                owner = key[0]
+                when = eligible(ready,*key[:3],count,meta)
+                if focus and owner!=key[1]:
+                    _,dest,slot = key[:3]
+                    source = router(dest,self.return_sender_core(owner,slot))
+                    target = router(owner,self.return_receiver_core(owner,dest,slot,when))
+                    hops,rate,_ = self.s.transfer_plan(source,target)
+                    wire = ceil(count*BF16_HIDDEN_ROW/self.h['payload_flit_bytes'])*self.h['wire_flit_bytes']
+                    when += ceil(wire*66e9/rate)+hops[-1][3]+hops[-1][4]
+                mask = meta['token_group_mask']
+                while mask:
+                    bit = mask & -mask
+                    last,rows = score[owner].get(bit,(0,0))
+                    score[owner][bit] = (max(last,when),rows+count)
+                    mask ^= bit
+            ordered = {owner:sorted(groups,key=lambda bit:(groups[bit],bit))[:2]
+                       for owner,groups in score.items()}
+            waves = {owner:sum(bits) for owner,bits in ordered.items()}
+            first_waves = {owner:bits[0] for owner,bits in ordered.items()}
+            stats = self.moe_peer_return_stats
+            stats['ready_wave_owner_layers'] = stats.get('ready_wave_owner_layers',0)+len(waves)
+            stats['ready_wave_changed_owner_layers'] = stats.get('ready_wave_changed_owner_layers',0)+sum(
+                mask!=0b11 for mask in waves.values())
+        for ready,key,count,deps,meta in pending:
+            when = eligible(ready,*key[:3],count,meta)
+            priority = 0b11 if waves is None else waves[key[0]]
+            tier = int(not (meta['token_group_mask'] & priority))
+            if focus:
+                # Release one complete M32 residual before spreading service
+                # across two groups. This affects priority, not eligibility.
+                tier = 0 if meta['token_group_mask'] & first_waves[key[0]] else tier+1
+            queue.append((when//window,tier,when,ready,key,count,deps,meta))
+        heapify(queue)
+        issued = {}
+        while queue:
+            _,tier,when,ready,key,count,deps,meta = heappop(queue)
+            earliest = eligible(ready,*key[:3],count,meta)
+            if earliest > when:
+                self.moe_peer_return_stats['credit_requeues'] += 1
+                heappush(queue,(earliest//window,tier,earliest,ready,key,count,deps,meta))
+                continue
+            owner,dest,slot = key[:3]
+            issued[key] = self.moe_return(dest,slot,owner,count,deps,**meta)
+        return issued
+
+    def commit_striped_return(self, dest, slot, owner, rows, deps, info):
+        """Stage disjoint N64 columns and publish the row after both stripes land."""
+        receivers = self.return_stripe_receivers(dest,slot)
+        pieces, arrivals = [],[]
+        for stripe,((root,shards),receiver) in enumerate(zip(self.return_stripes[slot],receivers,strict=True)):
+            width = sum(width for _,width in shards)
+            nbytes = rows*width
+            columns_by_lane = (stripe*8,8)
+            meta = dict(info,return_column_lanes=columns_by_lane,return_row_stride_bytes=BF16_HIDDEN_ROW,
+                        source_tensor='expert_output_sram_columns', destination_core=receiver)
+            tx = self._acquire(dest,root,deps,nbytes)
+            rx = self._acquire(owner,receiver,[],nbytes)
+            staged = self.gather_return_source(dest,slot,root,rows,[*tx,*rx],meta,shards=shards)
+            arrived = self._network(dest,root,owner,receiver,nbytes,[staged],'moe.peer_return_transfer',
+                                    burst_payload_bytes=self.return_burst_payload,**meta)
+            pieces.append((receiver,nbytes,columns_by_lane))
+            arrivals.append(arrived)
+        assert sum(nbytes for _,nbytes,_ in pieces)==rows*BF16_HIDDEN_ROW
+        done = self.s.direct_write(owner,[(core,nbytes) for core,nbytes,_ in pieces],arrivals,
+                                   'moe.peer_return_commit',return_column_stripes=pieces,**info)
+        for receiver in receivers:
+            self.comm_release[owner,receiver] = done
+        self.moe_peer_return_stats['sram_peer_rows'] += rows
+        self.moe_peer_return_stats['two_sender_rows'] += rows
+        self.moe_peer_return_stats['two_sender_chunks'] += 1
+        return done
+
+    def schedule_paired_return_writes(self, pending, eligible):
+        """Try a joint write for two received fragments on different local SRAM ports."""
+        s,stats = self.s,self.moe_peer_return_stats
+        guard = self.h['hbm_first_ticks']+self.h['sram_first_ticks']
+        rows_per_slot = self.comm_release.stride//BF16_HIDDEN_ROW
+        arrivals,expiry,issued = {},[],{}
+        queue = [(eligible(ready,*key[:3]),ready,key,count,deps,meta)
+                 for ready,key,count,deps,meta in pending]
+        heapify(queue)
+
+        def commit(owner,*fragments):
+            sources = [(write.core,write.size) for _,write in fragments]
+            if len(fragments)==1:
+                metadata = fragments[0][1].info
+            else:
+                metadata = dict(owner_card=owner,destination_tensor='moe_peer_return_spool',
+                    return_commit_ranges=tuple((write.core,write.info['source_card'],
+                        write.info['physical_slot'],write.info['destination_offset_bytes'],write.size)
+                        for _,write in fragments))
+            done = s.direct_write(owner,sources,[write.received for _,write in fragments],
+                                  'moe.peer_return_commit',**metadata)
+            for key,write in fragments:
+                self.comm_release[owner,write.core] = done
+                issued[key] = s.join('moe.peer_return_visible',[done])
+
+        def remember(owner,key,write):
+            arrivals[owner] = key,write
+            launch,_ = self.direct_hbm.service_window(owner,[(write.core,write.size)],write.received.end)
+            heappush(expiry,(launch+guard,owner,key))
+
+        while queue:
+            when,ready,key,count,deps,meta = heappop(queue)
+            while expiry and expiry[0][0] <= when:
+                _,owner,old_key = heappop(expiry)
+                if owner in arrivals and arrivals[owner][0]==old_key:
+                    commit(owner,arrivals.pop(owner))
+            owner,dest,slot = key[:3]
+            receiver = self._moe_aux_endpoint(dest,slot)
+            # CommSlots has one uncommitted acquisition per endpoint. Flush
+            # before a same-endpoint transfer or an unbatched multi-slot write.
+            if owner!=dest and owner in arrivals and (
+                    arrivals[owner][1].core==receiver or count>rows_per_slot):
+                commit(owner,arrivals.pop(owner))
+            earliest = eligible(ready,owner,dest,slot)
+            if earliest>when:
+                stats['credit_requeues'] += 1
+                heappush(queue,(earliest,ready,key,count,deps,meta))
+                continue
+            if owner==dest or count>rows_per_slot:
+                issued[key] = self.moe_return(dest,slot,owner,count,deps,**meta)
+                continue
+            new = self.moe_return(dest,slot,owner,count,deps,defer_commit=True,**meta)
+            if owner not in arrivals:
+                remember(owner,key,new)
+                continue
+            first,second = sorted((arrivals.pop(owner),(key,new)),key=lambda x:(x[1].received.end,x[0]))
+            a,b = first[1],second[1]
+            _,single_end = self.direct_hbm.service_window(owner,[(a.core,a.size)],a.received.end)
+            _,pair_end = self.direct_hbm.service_window(owner,[(a.core,a.size),(b.core,b.size)],b.received.end)
+            if pair_end-single_end<=guard:
+                commit(owner,first,second)
+                stats['hbm_commit_pairs'] += 1
+                stats['hbm_commit_paired_fragments'] += 2
+                stats['hbm_commit_max_extra_ticks'] = max(stats['hbm_commit_max_extra_ticks'],pair_end-single_end)
+            else:
+                commit(owner,first)
+                remember(owner,*second)
+        for owner,item in sorted(arrivals.items(),key=lambda x:(x[1][1].received.end,x[0])):
+            commit(owner,item)
+        return issued
+
+    def schedule_coalesced_returns(self, pending, eligible):
+        """Pack ready fragments when both endpoint slots become available."""
+        peers = defaultdict(deque)
+        for entry in sorted(pending,key=lambda x:(x[0],x[1])):
+            peers[entry[1][:3]].append(entry)
+        queue = [(eligible(rows[0][0],*peer), rows[0][0], rows[0][1]) for peer,rows in peers.items()]
+        heapify(queue)
+        capacity = self.comm_release.stride
+        if self.return_burst_payload:
+            capacity = min(capacity,self.return_burst_payload)
+        capacity //= BF16_HIDDEN_ROW
+        stats = self.moe_peer_return_stats
+        issued = {}
+        while queue:
+            when,ready,head = heappop(queue)
+            owner,dest,slot = peer = head[:3]
+            earliest = eligible(ready,*peer)
+            if earliest > when:
+                stats['credit_requeues'] += 1
+                heappush(queue,(earliest,ready,head))
+                continue
+
+            rows = peers[peer]
+            _,key,count,deps,meta = rows.popleft()
+            if dest != owner and rows and rows[0][0] <= when and count+rows[0][2] <= capacity:
+                fragments = [key]
+                ranges = [(meta['output_row_offset'],count)]
+                dependencies = dict.fromkeys(deps)
+                while rows and rows[0][0] <= when and count+rows[0][2] <= capacity:
+                    _,key,n,next_deps,info = rows.popleft()
+                    fragments.append(key)
+                    ranges.append((info['output_row_offset'],n))
+                    dependencies.update(dict.fromkeys(next_deps))
+                    count += n
+                # Sorting by physical row joins adjacent ranges and keeps packet layout explicit.
+                spans = []
+                for offset,n in sorted(ranges):
+                    if spans and sum(spans[-1]) == offset:
+                        first,length = spans[-1]
+                        spans[-1] = (first,length+n)
+                    else:
+                        assert not spans or sum(spans[-1]) < offset
+                        spans.append((offset,n))
+                done = self.moe_return(dest,slot,owner,count,list(dependencies),
+                                       output_row_offset=spans[0][0],source_row_ranges=tuple(spans),
+                                       coalesced_fragment_keys=tuple(fragments),packet_ready_tick=when)
+                issued.update(dict.fromkeys(fragments,done))
+                stats['coalesced_packets'] += 1
+                stats['coalesced_fragments'] += len(fragments)
+            else:
+                issued[key] = self.moe_return(dest,slot,owner,count,deps,**meta)
+            if rows:
+                ready,key = rows[0][:2]
+                heappush(queue,(eligible(ready,*peer),ready,key))
+        return issued
+
+    def gather_coalesced_return(self, dest, slot, root, wait, info):
+        """Gather exact source ranges into one finite slot without reading holes."""
+        s = self.s
+        cached_limit = self.return_sram_layout['rows'] if (dest,slot) in self.return_sram_groups else 0
+        sram, hbm = [], []
+        index = 0
+        for offset,rows in info['source_row_ranges']:
+            cached = min(rows,max(0,cached_limit-offset))
+            if cached:
+                sram.append((offset,cached,index*BF16_HIDDEN_ROW))
+            if cached < rows:
+                hbm.append((offset+cached,rows-cached,(index+cached)*BF16_HIDDEN_ROW))
+            index += rows
+        assert index == info['output_rows']
+        parts = []
+        if sram:
+            parts.append(self.gather_return_source(dest,slot,root,sum(rows for _,rows,_ in sram),wait,
+                         dict(info,source_tensor='expert_output_sram_columns'),segments=sram))
+        for offset,rows,byte_offset in hbm:
+            parts.append(self._read_return_hbm(dest,slot,root,rows,wait,
+                         dict(info,output_row_offset=offset,output_rows=rows,
+                                slot_data_offset_bytes=byte_offset)))
+        return s.join('moe.coalesced_return_staged',parts)
+
+    def moe_return(self, dest, slot, owner, count, deps, *, defer_commit=False, **meta):
         s = self.s
         size = count * BF16_HIDDEN_ROW
         bucket_offset = self.owner_offsets[owner]
@@ -213,11 +618,12 @@ class PeerReturnWorkload(DirectHBMWorkload):
             self.moe_peer_return_stats['local_rows'] += count
             return s.join('moe.local_expert_hbm_visible', deps)
 
-        send_core = self.return_sender_cores[slot]
-        receive_core = self._moe_aux_endpoint(dest, slot)
+        send_core = self.return_sender_core(owner,slot)
         rows_per_chunk = self.comm_release.stride // BF16_HIDDEN_ROW
         if not rows_per_chunk:
             raise ValueError('MoE return buffer does not fit one BF16 hidden row')
+        if defer_commit:
+            assert 0<count<=rows_per_chunk
         arrivals = []
         for first in range(0, count, rows_per_chunk):
             rows = min(count - first, rows_per_chunk)
@@ -227,34 +633,77 @@ class PeerReturnWorkload(DirectHBMWorkload):
                         owner_card=owner, source_card=dest, source_tensor='expert_output_spool',
                         destination_tensor='moe_peer_return_spool',
                         destination_offset_bytes=bucket_offset + first * BF16_HIDDEN_ROW)
-            wait = self._acquire(dest, send_core, deps, chunk_bytes)
-            wait = self._acquire(owner, receive_core, wait, chunk_bytes)
-            cached = (min(rows,max(0,self.return_sram_layout['rows']-info['output_row_offset']))
-                      if (dest, slot) in self.return_sram_groups else 0)
-            if cached:
-                info['source_tensor'] = 'expert_output_sram_columns'
-                staged = self.gather_return_source(dest, slot, send_core, cached, wait,
-                                                   dict(info,output_rows=cached,slot_data_offset_bytes=0))
-            if not cached:
-                staged = s.direct_read(dest, [(send_core, chunk_bytes)], wait, 'moe.peer_return_read', **info)
-            elif cached < rows:
-                info['source_tensor'] = 'expert_output_sram_and_hbm'
-                spill = s.direct_read(dest, [(send_core,(rows-cached)*BF16_HIDDEN_ROW)], wait,
-                                      'moe.peer_return_read', **dict(info,source_tensor='expert_output_spool',
-                                      output_row_offset=info['output_row_offset']+cached,output_rows=rows-cached,
-                                      slot_data_offset_bytes=cached*BF16_HIDDEN_ROW))
-                staged = s.join('moe.peer_return_sram_hbm_ready',[staged,spill])
+            if ('source_row_ranges' not in info and not defer_commit
+                    and self.returns_fit_sram(dest,slot,info['output_row_offset']+rows)):
+                arrivals.append(self.commit_striped_return(dest,slot,owner,rows,deps,info))
+                continue
+            receive_core = self._moe_aux_endpoint(dest,slot)
+            if self.return_dual_aux:
+                available = max(self.comm_release.next_release_tick((dest,send_core)),
+                                max((d.end for d in deps),default=0))
+                selected = self.return_receiver_core(owner,dest,slot,available)
+                if selected != receive_core:
+                    self.moe_peer_return_stats['alternate_receiver_chunks'] += 1
+                    self.moe_peer_return_stats['alternate_receiver_rows'] += rows
+                receive_core = selected
+            source_wait = self._acquire(dest,send_core,deps,chunk_bytes)
+            receiver_wait = self._acquire(owner,receive_core,[],chunk_bytes)
+            prefetch = (self.h.get('moe_return_prefetch_before_rx')
+                        or (self.h.get('moe_buffered_return_switch') or self.return_head_gate) and
+                        dest//CARDS_PER_SERVER!=owner//CARDS_PER_SERVER)
+            wait = source_wait if prefetch else [*source_wait,*receiver_wait]
+            if 'source_row_ranges' in info:
+                assert not first and rows == count
+                staged = self.gather_coalesced_return(dest,slot,send_core,wait,info)
+                info['source_tensor'] = 'expert_output_segmented'
+            else:
+                staged = self.gather_contiguous_return(dest,slot,send_core,rows,wait,info)
             received = self._network(dest, send_core, owner, receive_core, chunk_bytes, [staged],
-                                     'moe.peer_return_transfer', burst_payload_bytes=self.return_burst_payload, **info)
-            committed = s.direct_write(owner, [(receive_core, chunk_bytes)], [received],
-                                       'moe.peer_return_commit', **info)
-            self.comm_release[owner, receive_core] = committed
-            arrivals.append(committed)
+                                     'moe.peer_return_transfer', burst_payload_bytes=self.return_burst_payload,
+                                     launch_deps=receiver_wait if prefetch else (),**info)
+            if prefetch and receiver_wait and staged.end < receiver_wait[0].end:
+                self.moe_peer_return_stats['source_staged_before_receiver'] += 1
+                self.moe_peer_return_stats['prefetch_lead_ticks'] += receiver_wait[0].end-staged.end
+            if defer_commit:
+                arrivals.append(ReturnWrite(receive_core,chunk_bytes,received,info))
+            else:
+                committed = s.direct_write(owner, [(receive_core, chunk_bytes)], [received],
+                                           'moe.peer_return_commit', **info)
+                self.comm_release[owner, receive_core] = committed
+                arrivals.append(committed)
         stats = self.moe_peer_return_stats
         stats['peer_rows'] += count
         stats['peer_chunks'] += len(arrivals)
         stats['peer_payload_bytes'] += size
+        if send_core != self.return_sender_cores[slot]:
+            stats['alternate_sender_rows'] += count
+        if defer_commit:
+            return arrivals[0]
         return s.join('moe.peer_return_visible', arrivals)
+
+    def gather_contiguous_return(self, dest, slot, send_core, rows, wait, info):
+        s = self.s
+        cached = (min(rows,max(0,self.return_sram_layout['rows']-info['output_row_offset']))
+                  if (dest,slot) in self.return_sram_groups else 0)
+        if not cached:
+            return self._read_return_hbm(dest,slot,send_core,rows,wait,info)
+        info['source_tensor'] = 'expert_output_sram_columns'
+        staged = self.gather_return_source(dest,slot,send_core,cached,wait,
+                                           dict(info,output_rows=cached,slot_data_offset_bytes=0))
+        if cached < rows:
+            info['source_tensor'] = 'expert_output_sram_and_hbm'
+            spill = self._read_return_hbm(dest,slot,send_core,rows-cached,wait,
+                                  dict(info,source_tensor='expert_output_spool',
+                                         output_row_offset=info['output_row_offset']+cached,
+                                         output_rows=rows-cached,slot_data_offset_bytes=cached*BF16_HIDDEN_ROW))
+            staged = s.join('moe.peer_return_sram_hbm_ready',[staged,spill])
+        return staged
+
+    def shared_return(self, card, q, dep):
+        if self.decode_wave_layout is not None and self.s.context['layer_id']<40:
+            return self.fetch_to(card,q*BF16_HIDDEN_ROW,[dep],'shared.combine_input_read',MAIN,
+                                 workspace_offset_bytes=self.decode_wave_layout['shared_offset'])
+        return super().shared_return(card,q,dep)
 
     def stage(self, card, name, deps, flops, traffic, **meta):
         if name == 'moe.weighted_combine':
@@ -264,8 +713,21 @@ class PeerReturnWorkload(DirectHBMWorkload):
             payload = meta['token_rows'] * self.return_top * BF16_HIDDEN_ROW
             per_core, tail = divmod(payload, len(MAIN))
             assert not tail
+            if self.decode_wave_layout is not None and self.s.context['layer_id']<40:
+                layout = self.decode_wave_layout
+                meta['workspace_offset_bytes'] = (layout['combine_offset']
+                    + meta['token_offset']*self.return_top*layout['combine_row_bytes'])
+                meta['shared_workspace_offset_bytes'] = (layout['shared_offset']
+                    + meta['token_offset']*layout['combine_row_bytes'])
+            elif self.h.get('moe_shared_ready_combine') and self.s.context['layer_id']<40:
+                meta['workspace_offset_bytes'] = (1024+meta['token_offset']*self.return_top)*(
+                    BF16_HIDDEN_ROW//len(MAIN))
             fetched = self.s.direct_read(card, [(core, per_core) for core in MAIN], deps,
                                          'moe.peer_return_gather', **meta)
+            if self.routed_expert_region is not None or self.decode_wave_layout is not None:
+                previous = self.return_local_read_release.get(card)
+                if previous is None or fetched.end>previous.end:
+                    self.return_local_read_release[card] = fetched
             deps = [fetched]
             self.moe_peer_return_stats['gather_bytes'] += payload
         return super().stage(card, name, deps, flops, traffic, **meta)

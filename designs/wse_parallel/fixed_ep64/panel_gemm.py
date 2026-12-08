@@ -1,7 +1,7 @@
 """FP4 expert matmul with resident FP32 sums and a two-panel B buffer."""
 import math
 
-from .mapping import GROUPS, align, columns, packed
+from .mapping import GROUPS, align, columns, expert_columns, packed
 from .vector_cost import vector_workers
 
 
@@ -11,19 +11,27 @@ N_TILE = 64
 K_TILE = 128
 
 
-def panel_sizes(k_panel=K_PANEL):
+def panel_sizes(k_panel=K_PANEL, *, packed_rhs=False):
     return dict(a_tile=M_TILE*k_panel*2, b_pingpong=2*k_panel*N_TILE*2,
-                fp32_chains=2*M_TILE*N_TILE*4)
+                fp32_chains=(3 if packed_rhs else 2)*M_TILE*N_TILE*4)
 
-def decoded_panel_layout(layout):
+def compact_panel_fields(layout, *, packed_rhs=False):
+    sizes = {key: field['bytes'] for key,field in layout['fields'].items()}
+    panel = panel_sizes(packed_rhs=packed_rhs)
+    sizes['gate_up_weight_unpack_pingpong_bf16'] = panel['b_pingpong']
+    sizes['gate_up_partial_and_accumulator_fp32'] = panel['fp32_chains']
+    fields,bank_bytes = {},0
+    for key,size in sizes.items():
+        fields[key] = dict(offset=bank_bytes,bytes=size)
+        bank_bytes += align(size)
+    return fields,bank_bytes
+
+def decoded_panel_layout(layout, *, balanced=False, packed_rhs=False):
     """Alias unused whole-K scratch in the existing two-bank reservation."""
-    fields = {key: field['bytes'] for key,field in layout['fields'].items()}
-    fields['gate_up_weight_unpack_pingpong_bf16'] = panel_sizes()['b_pingpong']
-    fields['gate_up_partial_and_accumulator_fp32'] = panel_sizes()['fp32_chains']
-    bank_bytes = sum(align(size) for size in fields.values())
+    _,bank_bytes = compact_panel_fields(layout,packed_rhs=packed_rhs)
     cache_start = 2*bank_bytes
     offsets = []
-    for gate,down in zip(columns(2304),columns(5120)):
+    for gate,down in zip(expert_columns(2304,balanced=balanced),columns(5120)):
         gate_bytes = align(5120*2*sum(width for _,_,width in gate))
         down_bytes = align(2304*2*sum(width for _,_,width in down))
         offsets.append({'expert.gate':cache_start,'expert.down':cache_start+gate_bytes,
@@ -32,6 +40,29 @@ def decoded_panel_layout(layout):
     if peak > layout['reserved_bytes']:
         raise ValueError('decoded expert panels exceed per-core staging reservation')
     return dict(bank_bytes=bank_bytes,cache_start=cache_start,peak_bytes=peak,offsets=offsets)
+
+
+def early_panel_layout(attention, packed_row_bytes, *, balanced=False):
+    """One M32 tile in the unused tail of Attention bank 0 on its expert cores."""
+    width = max(sum(valid for _,valid,_ in lane) for lane in expert_columns(2304,balanced=balanced))
+    output_width = max(sum(valid for _,valid,_ in lane) for lane in columns(5120))
+    sizes = {
+        'input_mxfp8': M_TILE * packed_row_bytes,
+        'input_bf16': M_TILE * 5120 * 2,
+        'gate_bf16': M_TILE * width * 2,
+        'up_bf16': M_TILE * width * 2,
+        'activation_bf16': M_TILE * 2304 * 2,
+        'output_bf16': M_TILE * output_width * 2,
+        **panel_sizes(),
+    }
+    base = attention['bank_required_bytes']
+    fields, end = {}, base
+    for name, size in sizes.items():
+        fields[name] = dict(offset=end, bytes=size)
+        end += align(size)
+    if end > attention['bank_stride_bytes']:
+        raise ValueError('early expert tile exceeds free Attention bank tail')
+    return dict(base=base, end=end, fields=fields, bank_id=2, groups=list(range(1,7)))
 
 
 class PanelGemmMixin:
@@ -47,32 +78,41 @@ class PanelGemmMixin:
                                 unpack_work_saved=0,partial_write_avoided_bytes=0)
         self.panel_b_leases = {}
         self.panel_cache_layout = None
+        self.early_panel_layout = None
+        self.early_index_panel_layout = None
         self.up_panel_cache = {}
+        self.balance_expert_columns = self.h.get('expert_balanced_columns',False)
         self.expert_mx = self.h.get('expert_mx_profile')
+        self.packed_expert_rhs = bool(self.expert_mx and self.expert_mx.get('operand_format')=='packed_e2m1_n8')
         if self.expert_mx:
+            if self.balance_expert_columns and not self.packed_expert_rhs:
+                raise ValueError('the native MX profile does not cover the balanced N16 tail')
             if mode!='panel' or not self.h.get('fp8_dispatch') or self.h['core_hz']!=self.expert_mx['clock_hz']:
                 raise ValueError('expert MX requires panel GEMM, MXFP8 dispatch, and the native core clock')
             self.panel_stats.update(mx_cube_calls=0,mx_cast_tiles=0,mx_partial_write_bytes=0)
         if self.h.get('expert_decoded_panels', False):
             if mode != 'panel' or self.pipeline_policy != 'expert_streaming':
                 raise ValueError('decoded panels require the streaming expert matmul')
-            self.panel_cache_layout = decoded_panel_layout(self.pipeline_layout)
+            self.panel_cache_layout = decoded_panel_layout(
+                self.pipeline_layout,balanced=self.balance_expert_columns,packed_rhs=self.packed_expert_rhs)
             self.panel_stats.update(cache_hits=0,cache_fills=0,cache_read_bytes=0,
                                     cache_write_bytes=0,cache_unpack_work_saved=0)
         if self.h.get('expert_up_panel_cache'):
             if self.panel_cache_layout is None:
                 raise ValueError('up panel cache requires decoded expert panels')
-            self.allocate_up_panel_cache()
+            if not (self.h.get('moe_early_expert_index') or self.h.get('attention_selected_kv_cache')):
+                self.allocate_up_panel_cache()
 
     def allocate_up_panel_cache(self):
         panel_bytes = K_PANEL*N_TILE*2
+        partition = expert_columns(2304,balanced=self.balance_expert_columns)
         for row in self.memory['per_core']:
             group = row['group']
             if group is None or group == 7:
                 continue
             core = row['core']
             lane = GROUPS[group].index(core)
-            full_bytes = 5120 * 2 * sum(width for _,_,width in columns(2304)[lane])
+            full_bytes = 5120 * 2 * sum(width for _,_,width in partition[lane])
             start = align(row['total'])
             capacity = min(full_bytes, (self.h['sram_bytes_per_core']-start)//panel_bytes*panel_bytes)
             if capacity <= 0:
@@ -96,6 +136,16 @@ class PanelGemmMixin:
     def _panel_event(self, card, core, op, unit, deps, ticks, *, nbytes=0, flops=0, **meta):
         s = self.s
         key = f'System/Cards/Card {card}/Die {core//34}/Core {core}/{unit}'
+        if s.context.get('expert_early_tile'):
+            meta['expert_buffer_bank'] = s.context['expert_early_bank']
+            meta['expert_buffer_relative_offset'] = s.context['expert_buffer_relative_offset']
+            if s.context.get('expert_buffer_region') == 'moe_early_index_expert_tile':
+                meta['expert_buffer_region_base'] = self.early_index_panel_layout['region_by_core'][core]
+        if s.context.get('routed_expert_region'):
+            base = self.routed_expert_region['base_by_core'][core]
+            meta['expert_buffer_region_base'] = base
+            if 'decoded_panel_offset' in meta:
+                meta['decoded_panel_sram_address'] = base+meta['decoded_panel_offset']
         row = self.ledger[op]
         row['FLOPs'] += flops
         row['logical_bytes'] += nbytes
@@ -113,30 +163,47 @@ class PanelGemmMixin:
         rate = self.h['cube_flops_per_s_per_core']['bf16'] * self.h['cube_efficiency']
         return 640*instructions + math.ceil(work*66e9/rate)
 
-    def _panel_gemm(self, card, op, key, tiles, decoded=None):
+    def _panel_gemm(self, card, op, key, tiles, decoded=None, *, weights_ready=None):
         s = self.s
         k,n = (2304,5120) if op=='expert.down' else (5120,2304)
         group = GROUPS[s.context['expert_group']]
         assert k % K_TILE == 0
         assert 1 <= len(tiles) <= 2
-        weights = panel_sizes()
-        assert weights['b_pingpong'] <= self.pipeline_layout['fields']['gate_up_weight_unpack_pingpong_bf16']['bytes']
-        assert weights['fp32_chains'] <= 32*1024
         result = [[] for _ in tiles]
         if not hasattr(self,'panel_acc_leases'):
             self.panel_acc_leases = {}
         mx = self.expert_mx if (op=='expert.up' or op=='expert.gate' and self.h.get('expert_mx_ops')=='gate-up') else None
-        if mx:
-            partial = M_TILE*32*4
-            # The two activation banks are separate allocations. Each has one
-            # partial and two FP32 accumulator slots for its current N32 tile.
-            assert 3*partial <= weights['fp32_chains']
+        if self.packed_expert_rhs and s.context.get('expert_early_tile'):
+            # The early bank keeps its existing BF16 activation layout.
+            mx = None
+        packed_rhs = bool(mx and self.packed_expert_rhs)
+        compact_m = tuple(16 if self.h.get('expert_bf16_m16_tail') and not mx
+                          and op in ('expert.gate','expert.up')
+                          and not s.context.get('expert_early_tile') and rows<=16 else M_TILE
+                          for _,rows,_ in tiles)
+        short = compact_m.count(16)
+        if short:
+            self.panel_stats['bf16_m16_tail_tiles'] = self.panel_stats.get('bf16_m16_tail_tiles',0)+short
+            self.panel_stats['bf16_tail_padded_flops_saved'] = (
+                self.panel_stats.get('bf16_tail_padded_flops_saved',0)+short*2*16*k*n)
+        cell_acc = packed_rhs and mx['accumulator']=='cube_cell_fp32'
+        weights = panel_sizes(packed_rhs=packed_rhs)
+        fields = self.pipeline_layout['fields']
+        assert weights['b_pingpong'] <= fields['gate_up_weight_unpack_pingpong_bf16']['bytes']
+        assert weights['fp32_chains'] <= fields['gate_up_partial_and_accumulator_fp32']['bytes']
+        if short:
+            if getattr(self,'routed_expert_region',None):
+                fields = self.routed_expert_region['fields']
+            elif self.panel_cache_layout is not None:
+                fields,_ = compact_panel_fields(self.pipeline_layout)
+            scratch = fields['gate_up_partial_and_accumulator_fp32']
         self.panel_stats['m_tiles'] += len(tiles)
         self.panel_stats['pairs'] += len(tiles) == 2
-        for lane,(core,n_tiles) in enumerate(zip(group,columns(n,len(group)))):
+        partition = expert_columns(n,len(group),balanced=self.balance_expert_columns)
+        for lane,(core,n_tiles) in enumerate(zip(group,partition)):
             if not n_tiles:
                 continue
-            if mx:
+            if mx and not packed_rhs:
                 assert all(valid==width==64 for _,valid,width in n_tiles)
                 n_tiles = [(col+half,32,32) for col,_,_ in n_tiles for half in (0,32)]
             prefix = (card, core, tiles[0][0])
@@ -146,29 +213,56 @@ class PanelGemmMixin:
             for bank,_,dep in tiles:
                 last = self.panel_acc_leases.get((card,core,bank))
                 chain.append(s.join(op+'.acc_acquire',[dep,last]) if last is not None else dep)
-            for local_index,(col, valid, width) in enumerate(n_tiles):
+            local_width = 0
+            for col, valid, width in n_tiles:
                 assert width <= N_TILE
+                partial = M_TILE*width*4
+                if mx and not cell_acc:
+                    # One partial and two accumulator slots per activation bank.
+                    assert 3*partial <= weights['fp32_chains']
+                timing = mx['widths'][str(width)] if packed_rhs else None
+                if packed_rhs:
+                    mx_cube_ticks = 40*timing['cube_cycles']
+                    if cell_acc:
+                        # One A tile per active M, two packed B slots, and two
+                        # FP32 C tiles per active M. All fit on one PE.
+                        footprint = (len(tiles)*(M_TILE*K_PANEL*33//32+2*partial)
+                                     +2*packed(K_PANEL,width,'fp4'))
+                        assert footprint<=mx['cellreg_bytes_per_pe']
+                        self.panel_stats['mx_cellreg_peak_bytes'] = max(
+                            self.panel_stats.get('mx_cellreg_peak_bytes',0),footprint)
+                    else:
+                        vec_cycles = timing['vec_add_cycles']
+                elif mx:
+                    mx_cube_ticks = 40*mx['mx_cube_cycles']
+                    vec_cycles = mx['vec_add_fp32_cycles']
                 for step, start in enumerate(range(0, k, K_PANEL)):
                     span = min(K_PANEL,k-start)
                     b_slot = step % 2
-                    waits = [tiles[0][2]]
+                    waits = [tiles[0][2] if weights_ready is None else weights_ready]
                     if b_free[b_slot] is not None:
                         waits.append(b_free[b_slot])
                     bp = packed(span,width,'fp4')
-                    meta = dict(weight_tensor=key, n_offset=col, k_offset=start,
+                    meta = dict(weight_tensor=key, n_offset=col, n_valid=valid, n_size=width, k_offset=start,
                                 k_size=span, panel_buffer=b_slot, shared_m_tiles=len(tiles))
-                    unpack_work = (1 if mx else 4)*span*width
-                    b_bytes = span*width*33//32 if mx else span*width*2
+                    unpack_work = 0 if packed_rhs else (1 if mx else 4)*span*width
+                    b_bytes = bp if packed_rhs else (span*width*33//32 if mx else span*width*2)
                     cache_key = (op,core,col,start)
-                    cache_offset = b_bytes*(local_index*k+start)//span
-                    if mx:
+                    element_offset = local_width*k+start*width
+                    cache_offset = element_offset*33//32 if mx else element_offset*2
+                    if packed_rhs:
+                        assert (M_TILE,width,span)==tuple(timing['shape'])
+                        assert 2*bp <= weights['b_pingpong']
+                        meta.update(rhs_dtype='e2m1+e8m0',rhs_layout='packed_n8',
+                                    lhs_dtype='e4m3+e8m0',accumulator_dtype='fp32')
+                    elif mx:
                         assert span==K_PANEL and (M_TILE,width,span)==tuple(mx['tile_shape'])
                         meta.update(rhs_dtype='e4m3+e8m0',lhs_dtype='e4m3+e8m0',accumulator_dtype='fp32')
-                    if op=='expert.up':
+                    if not packed_rhs and op=='expert.up':
                         layout = self.up_panel_cache.get(core)
                         if layout and decoded is not None and cache_offset+b_bytes<=layout['bytes']:
                             meta['decoded_panel_sram_address'] = layout['base']+cache_offset
-                    elif decoded is not None:
+                    elif not packed_rhs and decoded is not None:
                         layout = self.panel_cache_layout['offsets'][lane]
                         offset = layout[op]+cache_offset
                         assert offset+b_bytes <= layout['end']
@@ -178,7 +272,9 @@ class PanelGemmMixin:
                     if cached is None:
                         br = self._panel_event(card,core,op+'.panel_packed_read','SRAM',waits,
                                                self.h['sram_first_ticks']+self._memory_ticks(bp),nbytes=bp,**meta)
-                        if mx:
+                        if packed_rhs:
+                            conv = br
+                        elif mx:
                             groups,tail=divmod(span*width,mx['convert_elements'])
                             assert not tail
                             pes=self.h['ssm_vector']['pes']
@@ -198,8 +294,13 @@ class PanelGemmMixin:
                         self.panel_stats['cache_hits'] += 1
                         self.panel_stats['cache_read_bytes'] += b_bytes
                         self.panel_stats['cache_unpack_work_saved'] += unpack_work
-                    b = conv if mx and cached is not None else self._panel_event(
-                        card,core,op+'.panel_b_ready','MEM',[conv],40+self._memory_ticks(b_bytes),nbytes=b_bytes,**meta)
+                    if packed_rhs:
+                        # Post-response fill. The SRAM service was charged by br.
+                        b = self._panel_event(card,core,op+'.packed_b_fill','MEM',[conv],
+                                              40*timing['b_fill_cycles'],nbytes=bp,**meta)
+                    else:
+                        b = conv if mx and cached is not None else self._panel_event(
+                            card,core,op+'.panel_b_ready','MEM',[conv],40+self._memory_ticks(b_bytes),nbytes=b_bytes,**meta)
                     self.panel_stats['packed_weight_bytes_saved'] += bp*(len(tiles)-1)
                     self.panel_stats['unpack_work_saved'] += unpack_work*(len(tiles)-1)
                     used = []
@@ -214,32 +315,59 @@ class PanelGemmMixin:
                         decoded[cache_key] = written
                         used.append(written)
                         result[0].append(written)
-                    if mx and cached is None:
+                    if mx and cached is None and not packed_rhs:
                         b = self._panel_event(card,core,op+'.mx_panel_b_load','SRAM',[b],
                                               self.h['sram_first_ticks']+self._memory_ticks(b_bytes),nbytes=b_bytes,**meta)
                     for i,(bank,rows,_) in enumerate(tiles):
-                        a_bytes = M_TILE*span*33//32 if mx else M_TILE*span*2
+                        m = compact_m[i]
+                        tile_meta = dict(meta,physical_m_rows=m) if m!=M_TILE else meta
+                        a_bytes = m*span*33//32 if mx else m*span*2
                         ar = self._panel_event(card,core,op+'.panel_a_read','SRAM',[chain[i]],
                                                self.h['sram_first_ticks']+self._memory_ticks(a_bytes),
-                                               nbytes=a_bytes,expert_buffer_bank=bank,**meta)
-                        work = 2*M_TILE*span*width
+                                               nbytes=a_bytes,expert_buffer_bank=bank,**tile_meta)
+                        if packed_rhs:
+                            ar = self._panel_event(card,core,op+'.packed_a_fill','MEM',[ar],
+                                                   40*timing['a_fill_cycles'],nbytes=a_bytes,
+                                                   expert_buffer_bank=bank,**meta)
+                        work = 2*m*span*width
+                        ticks = mx_cube_ticks if mx else self._cube_ticks(work,span//K_TILE)
+                        if cell_acc and step:
+                            ticks = 40*timing['cube_accumulate_cycles']
                         cube = self._panel_event(card,core,op+'.panel_accumulate','Cube',[ar,b],
-                                                 mx['mx_cube_cycles']*40 if mx else self._cube_ticks(work,span//K_TILE),flops=work,
-                                                 expert_buffer_bank=bank,**meta)
+                                                 ticks,flops=work,
+                                                 expert_buffer_bank=bank,**tile_meta)
                         chain[i] = cube
                         used.append(cube)
                         if mx:
                             self.panel_stats['mx_cube_calls'] += 1
-                            chain[i] = self._mx_sum_panel(card,core,op,bank,cube,step,partial,meta)
+                        if mx and not cell_acc:
+                            chain[i] = self._mx_sum_panel(card,core,op,bank,cube,step,partial,vec_cycles,meta)
+                        elif m==16:
+                            assert width in (16,64) and 3*m*width*4<=scratch['bytes']
+                            chain[i] = self._short_bf16_tail_sum(
+                                card,core,op,bank,cube,step,width,scratch['offset'],tile_meta)
                     b_free[b_slot] = max(used,key=lambda d:d.end)
                 if not mx:
-                    self.panel_stats['partial_write_avoided_bytes'] += (k//K_TILE)*M_TILE*width*4*len(tiles)
+                    self.panel_stats['partial_write_avoided_bytes'] += (k//K_TILE)*M_TILE*width*4*(len(tiles)-short)
+                local_width += width
                 for i,(bank,rows,_) in enumerate(tiles):
                     elems = rows*valid
-                    if mx:
+                    if cell_acc:
+                        # The final FP32 tile crosses the local writeback path once.
+                        chain[i] = self._panel_event(card,core,op+'.mx_final_read','MEM',[chain[i]],
+                                                     40+self._memory_ticks(partial),
+                                                     nbytes=partial,expert_buffer_bank=bank,n_offset=col)
+                    elif mx:
                         chain[i] = self._panel_event(card,core,op+'.mx_final_read','SRAM',[chain[i]],
                                                      self.h['sram_first_ticks']+self._memory_ticks(partial),
                                                      nbytes=partial,expert_buffer_bank=bank,n_offset=col)
+                    elif compact_m[i]==16:
+                        final_bytes = 16*width*4
+                        chain[i] = self._panel_event(card,core,op+'.m16_final_read','SRAM',[chain[i]],
+                                                     self.h['sram_first_ticks']+self._memory_ticks(final_bytes),
+                                                     nbytes=final_bytes,expert_buffer_bank=bank,n_offset=col,
+                                                     accumulator_offset_in_bank=(scratch['offset']
+                                                         +((k-1)//K_PANEL%2)*final_bytes))
                     workers = vector_workers(self.h,'cast',elems) if 'ssm_vector' in self.h else ()
                     clear = self._panel_event(card,core,op+'.output_cast','Vec',[chain[i]],
                                               max(workers) if workers else self._vec_ticks(elems),
@@ -253,7 +381,32 @@ class PanelGemmMixin:
                 result[i].append(done)
         return [s.join(op+'.resident_acc_complete',done) for done in result]
 
-    def _mx_sum_panel(self, card, core, op, bank, cube, panel, size, meta):
+    def _short_bf16_tail_sum(self, card, core, op, bank, cube, step, width, offset, meta):
+        # The native M16 witness uses an explicit FP32 TADD between K512
+        # chunks. Two alternating sums and one partial fit in each bank.
+        size = 16*width*4
+        fields = dict(meta,expert_buffer_bank=bank)
+        target = offset+(step%2)*size
+        prior = offset+((step-1)%2)*size
+        temporary = offset+2*size if step else target
+        emit = self._panel_event(card,core,op+'.m16_partial_writeback','MEM',[cube],40,**fields)
+        partial = self._panel_event(card,core,op+'.m16_partial_write','SRAM',[emit],
+                                    self.h['sram_first_ticks']+self._memory_ticks(size),
+                                    nbytes=size,accumulator_offset_in_bank=temporary,**fields)
+        if not step:
+            return partial
+        read = self._panel_event(card,core,op+'.m16_acc_read','SRAM',[partial],
+                                 self.h['sram_first_ticks']+self._memory_ticks(2*size),
+                                 nbytes=2*size,accumulator_input_offsets_in_bank=(prior,temporary),**fields)
+        cycles = 19 if width==16 else 43
+        update = self._panel_event(card,core,op+'.m16_acc_add','Vec',[read],40*cycles,
+                                   flops=size//4,**fields)
+        emit = self._panel_event(card,core,op+'.m16_acc_writeback','MEM',[update],40,**fields)
+        return self._panel_event(card,core,op+'.m16_acc_write','SRAM',[emit],
+                                 self.h['sram_first_ticks']+self._memory_ticks(size),
+                                 nbytes=size,accumulator_offset_in_bank=target,**fields)
+
+    def _mx_sum_panel(self, card, core, op, bank, cube, panel, size, vec_cycles, meta):
         info=dict(meta,expert_buffer_bank=bank)
         partial = self._panel_event(card,core,op+'.mx_partial_write','MEM',[cube],
                                     40+self._memory_ticks(size),nbytes=size,**info)
@@ -263,7 +416,7 @@ class PanelGemmMixin:
         operands = self._panel_event(card,core,op+'.mx_acc_read','SRAM',[partial],
                                      self.h['sram_first_ticks']+self._memory_ticks(2*size),nbytes=2*size,**info)
         add = self._panel_event(card,core,op+'.mx_acc_add','Vec',[operands],
-                                40*self.expert_mx['vec_add_fp32_cycles'],flops=size//4,**info)
+                                40*vec_cycles,flops=size//4,**info)
         self.panel_stats['mx_partial_write_bytes'] += size
         return self._panel_event(card,core,op+'.mx_acc_write','MEM',[add],
                                  40+self._memory_ticks(size),nbytes=size,**info)
@@ -283,6 +436,97 @@ class PanelGemmMixin:
         except StopIteration as stop:
             return stop.value
 
+    def _expert_panel_compute(self, card, slot, layer, wave, decoded, *, weights_ready=None):
+        key = f'{layer}.slot{slot}'
+        if (self.packed_expert_rhs and self.expert_mx.get('gate_up_shared_a')
+                and not self.s.context.get('expert_early_tile')):
+            gate, up = self._shared_a_gate_up(card,slot,key,wave,weights_ready)
+        else:
+            gate = self._panel_gemm(card,'expert.gate',key+'.gate',wave,decoded,weights_ready=weights_ready)
+            up = self._panel_gemm(card,'expert.up',key+'.up',wave,
+                                  decoded if self.up_panel_cache else None,weights_ready=weights_ready)
+        inputs = []
+        cores = GROUPS[slot]
+        for (bank,rows,_),g,u in zip(wave,gate,up):
+            act = self.stage(card,'expert.swiglu',[g,u],rows*2304*18,rows*2304*8,cores=cores)
+            act = self.collective(card,act,rows*2304*2,'expert.local_intermediate',cores)
+            inputs.append((bank,rows,act))
+        return self._panel_gemm(card,'expert.down',key+'.down',inputs,decoded,weights_ready=weights_ready)
+
+    def _shared_a_gate_up(self, card, slot, key, wave, weights_ready):
+        """Two independent FP32 chains consume one activation tile per K panel."""
+        s = self.s
+        ops = ('expert.gate','expert.up')
+        result = {op:[[] for _ in wave] for op in ops}
+        assert 1<=len(wave)<=2
+        if not hasattr(self,'panel_acc_leases'):
+            self.panel_acc_leases = {}
+        self.panel_stats['m_tiles'] += 2*len(wave)
+        self.panel_stats['pairs'] += 2*(len(wave)==2)
+        for core, slices in zip(GROUPS[slot],expert_columns(2304,balanced=self.balance_expert_columns)):
+            previous = [s.join('expert.gate_up.acquire',[dep,self.panel_acc_leases.get((card,core,bank))])
+                        for bank,_,dep in wave]
+            buffers = self.panel_b_leases.setdefault((card,core,wave[0][0]),[None,None])
+            for col,valid,width in slices:
+                timing = self.expert_mx['widths'][str(width)]
+                assert (M_TILE,width,K_PANEL)==tuple(timing['shape'])
+                ab, bb, cb = packed(M_TILE,K_PANEL,'fp8'), packed(K_PANEL,width,'fp4'), M_TILE*width*4
+                # Two B slots per projection and two C tiles per M/projection.
+                footprint = len(wave)*(ab+4*cb)+4*bb
+                assert footprint<=self.expert_mx['cellreg_bytes_per_pe']
+                assert 4*bb<=panel_sizes()['b_pingpong']
+                self.panel_stats['mx_cellreg_peak_bytes'] = max(self.panel_stats.get('mx_cellreg_peak_bytes',0),footprint)
+                chain = {op:previous.copy() for op in ops}
+                for step,start in enumerate(range(0,5120,K_PANEL)):
+                    b_slot = step % len(buffers)
+                    b_deps = [weights_ready or wave[0][2],buffers[b_slot]]
+                    meta = dict(n_offset=col,n_valid=valid,n_size=width,k_offset=start,k_size=K_PANEL,
+                                panel_buffer=b_slot,shared_m_tiles=len(wave),shared_gate_up_a=True,
+                                lhs_dtype='e4m3+e8m0',rhs_dtype='e2m1+e8m0',
+                                rhs_layout='packed_n8',accumulator_dtype='fp32')
+                    operands = {}
+                    for op in ops:
+                        info = dict(meta,weight_tensor=f'{key}.{op.split(".")[-1]}')
+                        read = self._panel_event(card,core,op+'.panel_packed_read','SRAM',b_deps,
+                                                 self.h['sram_first_ticks']+self._memory_ticks(bb),
+                                                 nbytes=bb,**info)
+                        operands[op] = self._panel_event(card,core,op+'.packed_b_fill','MEM',[read],
+                                                         40*timing['b_fill_cycles'],nbytes=bb,**info)
+                    ticks = 40*timing['cube_accumulate_cycles' if step else 'cube_cycles']
+                    for index,(bank,_,_) in enumerate(wave):
+                        a_deps = [chain[op][index] for op in ops]
+                        read = self._panel_event(card,core,'expert.gate_up.panel_a_read','SRAM',a_deps,
+                                                 self.h['sram_first_ticks']+self._memory_ticks(ab),
+                                                 nbytes=ab,expert_buffer_bank=bank,**meta)
+                        a = self._panel_event(card,core,'expert.gate_up.packed_a_fill','MEM',[read],
+                                              40*timing['a_fill_cycles'],nbytes=ab,expert_buffer_bank=bank,**meta)
+                        for op in ops:
+                            chain[op][index] = self._panel_event(
+                                card,core,op+'.panel_accumulate','Cube',[a,operands[op],chain[op][index]],
+                                ticks,flops=2*M_TILE*K_PANEL*width,expert_buffer_bank=bank,**meta)
+                    buffers[b_slot] = max((done for part in chain.values() for done in part),key=lambda d:d.end)
+                    self.panel_stats['mx_cube_calls'] += 2*len(wave)
+                    self.panel_stats['packed_weight_bytes_saved'] += 2*bb*(len(wave)-1)
+                    self.panel_stats['mx_shared_a_bytes_saved'] = self.panel_stats.get('mx_shared_a_bytes_saved',0)+ab*len(wave)
+                for index,(bank,rows,_) in enumerate(wave):
+                    ends = []
+                    for op in ops:
+                        info = dict(expert_buffer_bank=bank,n_offset=col,shared_gate_up_a=True)
+                        read = self._panel_event(card,core,op+'.mx_final_read','MEM',[chain[op][index]],
+                                                 40+self._memory_ticks(cb),nbytes=cb,**info)
+                        elems = rows*valid
+                        workers = vector_workers(self.h,'cast',elems)
+                        cast = self._panel_event(card,core,op+'.output_cast','Vec',[read],max(workers),
+                                                 flops=elems,vec_worker_ticks=workers,**info)
+                        done = self._panel_event(card,core,op+'.output_write','MEM',[cast],
+                                                 40+self._memory_ticks(elems*2),nbytes=elems*2,**info)
+                        result[op][index].append(done)
+                        ends.append(done)
+                    previous[index] = s.join('expert.gate_up.next_columns',ends)
+            for (bank,_,_),done in zip(wave,previous):
+                self.panel_acc_leases[card,core,bank] = done
+        return tuple([s.join(op+'.resident_acc_complete',done) for done in result[op]] for op in ops)
+
     def _expert_panel_waves(self, card, slot, deps, layer, input_jobs, tile_outputs):
         s = self.s
         cores = GROUPS[slot]
@@ -290,7 +534,62 @@ class PanelGemmMixin:
         banks = self.expert_banks.setdefault((card,slot),[None,None])
         done = []
         tile = 0
+        separate = getattr(self,'routed_expert_region',None) if layer<40 else None
+        prefetch_weights = self.h.get('expert_prefetch_panel_weights',False)
+        isolated = self.early_index_panel_layout
+        double = isolated is not None and 'bank_stride_bytes' in isolated and slot in isolated['groups']
+        early = isolated if double or layer in self.m['index_source_layers'] else self.early_panel_layout
+        if not separate and early and slot in early['groups'] and input_jobs and input_jobs[0]['rows']==M_TILE:
+            # The shallow slot can alias scratch from the previous layer.
+            # Also wait for every receive covering this M32 tile.
+            acquire = self.early_panel_ready[card]
+            release = self.wave_bank_release[card]
+            previous_owners = [d for d in (*banks,acquire) if d is not None]
+            for index,job in enumerate(input_jobs[:1+double]):
+                incoming = [*job['deps'],*previous_owners]
+                ready = max(d.end for d in incoming)
+                if acquire is None or release is None or ready>=release.end or job['rows']!=M_TILE:
+                    break
+                yield ready
+                bank = early['bank_id']+index
+                shift = index*early.get('bank_stride_bytes',0)
+                offset = early['base']+shift
+                s.context.update(expert_group=slot,expert_early_tile=True,expert_early_bank=bank,
+                                 expert_buffer_relative_offset=offset)
+                if early is isolated:
+                    s.context['expert_buffer_region'] = 'moe_early_index_expert_tile'
+                placement = dict(input_row_offset=index*M_TILE,input_rows=M_TILE,expert_buffer_bank=bank,
+                                 expert_buffer_relative_offset=offset,
+                                 packed_input_offset=shift+early['fields']['input_mxfp8']['offset'],
+                                 bf16_input_offset=shift+early['fields']['input_bf16']['offset'])
+                token = self.expert_input(card,slot,M_TILE,incoming,False,**placement)
+                weights_ready = s.join('expert.weight_buffers_ready',incoming) if prefetch_weights else None
+                output, = self._expert_panel_compute(card,slot,layer,[(bank,M_TILE,token)],None,
+                                                     weights_ready=weights_ready)
+                done.append(self.expert_output(card,slot,M_TILE,output,output_row_offset=index*M_TILE))
+                banks[index] = done[-1]
+                if tile_outputs is not None:
+                    tile_outputs.append(done[-1])
+                initial = s.join('expert.early_tail_release',[initial,done[-1]])
+                stats = self.pipeline_stats
+                stats['tiles'] += 1
+                stats['max_inflight_tiles'] = max(stats['max_inflight_tiles'],1)
+                stats['early_tail_tiles'] += 1
+                stats['early_tail_inputs_before_attention_release'] += token.end < release.end
+                stats['early_tail_outputs_before_attention_release'] += done[-1].end < release.end
+                if index:
+                    stats['second_early_expert_tiles'] += 1
+                if early is isolated and layer in self.m['index_source_layers']:
+                    stats['early_index_tiles'] += 1
+                    stats['early_index_inputs_before_release'] += token.end < release.end
+                s.context.pop('expert_early_tile')
+                s.context.pop('expert_early_bank')
+                s.context.pop('expert_buffer_relative_offset')
+                s.context.pop('expert_buffer_region',None)
+                s.context.pop('expert_group')
+                tile = index+1
         reuse = self.reuse_expert_weights
+        pair_wait = self.h.get('expert_pair_wait_ticks',0)
         # Immutable for this expert's invocation only. The next layer can
         # reuse the same address range after the existing bank release.
         decoded = {} if self.panel_cache_layout is not None and len(input_jobs)>2 else None
@@ -301,14 +600,31 @@ class PanelGemmMixin:
         while tile < len(input_jobs):
             yield max(d.end for d in input_deps(tile))
             s.context['expert_group'] = slot
+            if separate:
+                s.context['routed_expert_region'] = True
+            # Weight tiles already reside on these cores. Start their two B
+            # buffers after the bank/dispatch claim while A is loaded/decoded.
+            # Cube still waits for both operands and each B slot's last reader.
+            weights_ready = s.join('expert.weight_buffers_ready',input_deps(tile)) if prefetch_weights else None
             wave = []
             for index in (tile,tile+1):
                 if index >= len(input_jobs):
                     break
                 waits = input_deps(index)
                 ready = max(d.end for d in waits)
-                if wave and (not reuse or ready > wave[0][2].end):
-                    break
+                if wave:
+                    delay = max(0,ready-wave[0][2].end)
+                    # Keep the first result on its normal path. The bounded
+                    # wait only trades latency for a repeat weight stream on
+                    # subsequent full-size pairs.
+                    limit = pair_wait if tile and wave[0][1]==input_jobs[index]['rows']==M_TILE else 0
+                    if not reuse or delay > limit:
+                        break
+                    if delay:
+                        stats = self.panel_stats
+                        stats['waited_full_pairs'] = stats.get('waited_full_pairs',0)+1
+                        stats['pair_wait_ticks'] = stats.get('pair_wait_ticks',0)+delay
+                        stats['max_pair_wait_ticks'] = max(stats.get('max_pair_wait_ticks',0),delay)
                 bank = index%2
                 rows = input_jobs[index]['rows']
                 active = sum(x is not None and x.end>ready for x in banks)
@@ -318,27 +634,31 @@ class PanelGemmMixin:
                 self.pipeline_stats['max_inflight_tiles'] = max(self.pipeline_stats['max_inflight_tiles'], 2 if active or wave else 1)
                 self.pipeline_stats['overlapping_tile_starts'] += bool(active or wave)
                 placement = dict(input_row_offset=index*M_TILE,input_rows=rows)
+                if separate:
+                    fields = separate['fields']
+                    base = bank*separate['bank_stride_bytes']
+                    placement.update(expert_buffer_bank=bank,
+                                     packed_input_offset=base+fields['gate_fp32']['offset'],
+                                     bf16_input_offset=base+fields['input_bf16']['offset'])
                 if self.expert_mx:
                     placement['retain_mxfp8'] = True
                 if 'physical_input_ranges' in input_jobs[index]:
                     placement['input_ranges'] = input_jobs[index]['physical_input_ranges']
                 token = self.expert_input(card,slot,rows,waits,False,**placement)
+                if separate:
+                    self.pipeline_stats['separate_expert_early_inputs'] += token.end<self.wave_bank_release[card].end
                 wave.append((bank,rows,token))
-            gate = self._panel_gemm(card,'expert.gate',f'{layer}.slot{slot}.gate',wave,decoded)
-            up = self._panel_gemm(card,'expert.up',f'{layer}.slot{slot}.up',wave,
-                                  decoded if self.up_panel_cache else None)
-            inputs = []
-            for (bank,rows,_),g,u in zip(wave,gate,up):
-                act = self.stage(card,'expert.swiglu',[g,u],rows*2304*18,rows*2304*8,cores=cores)
-                act = self.collective(card,act,rows*2304*2,'expert.local_intermediate',cores)
-                inputs.append((bank,rows,act))
-            down = self._panel_gemm(card,'expert.down',f'{layer}.slot{slot}.down',inputs,decoded)
+            down = self._expert_panel_compute(card,slot,layer,wave,decoded,weights_ready=weights_ready)
             for i,((bank,rows,_),token) in enumerate(zip(wave,down)):
                 out = self.expert_output(card,slot,rows,token,output_row_offset=(tile+i)*M_TILE)
                 banks[bank] = out
                 done.append(out)
+                if separate:
+                    self.pipeline_stats['separate_expert_early_outputs'] += out.end<self.wave_bank_release[card].end
                 if tile_outputs is not None:
                     tile_outputs.append(out)
             tile += len(wave)
             s.context.pop('expert_group')
+            if separate:
+                s.context.pop('routed_expert_region')
         return s.join('expert.complete',done or deps)

@@ -4,6 +4,9 @@ Submission is single threaded. Repeated acquisition before commit aliases the
 same endpoint lease (local Engram request/response). A later completion extends
 that lease until the receiver has drained the data. No early visibility.
 """
+from contextlib import contextmanager
+
+
 class CommSlots:
     def __init__(self, count, capacity):
         if count < 1 or capacity // count < 4096:
@@ -12,10 +15,27 @@ class CommSlots:
         self.stride=(capacity//count//4096)*4096 if count>1 else capacity
         self.pool={};self.selected={};self.pending=set()
         self.acquires=0;self.max_bytes=0
+        self.restricted_cores = ()
+
+    @contextmanager
+    def reserve_first_half(self, cores):
+        """Keep the first half available for later reservations on these cores."""
+        assert not self.restricted_cores and not self.pending and self.count >= 2
+        self.restricted_cores = cores
+        try:
+            yield
+            assert not self.pending
+        finally:
+            self.restricted_cores = ()
+
+    def usable_slots(self, key):
+        start = self.count//2 if self.restricted_cores and key[1] in self.restricted_cores else 0
+        return range(start,self.count)
+
     def get(self,key):
         slots=self.pool.setdefault(key,[None]*self.count)
         if key not in self.pending:
-            self.selected[key]=min(range(self.count),key=lambda i: (-1 if slots[i] is None else slots[i].end,i))
+            self.selected[key]=min(self.usable_slots(key),key=lambda i: (-1 if slots[i] is None else slots[i].end,i))
             self.pending.add(key)
         self.acquires+=1
         return slots[self.selected[key]]
@@ -24,7 +44,7 @@ class CommSlots:
         slots = self.pool.get(key)
         if slots is None:
             return 0
-        return min(0 if slot is None else slot.end for slot in slots)
+        return min(0 if slots[i] is None else slots[i].end for i in self.usable_slots(key))
     def __setitem__(self,key,value):
         if key not in self.selected:raise AssertionError('release without acquisition')
         slot=self.selected[key];old=self.pool[key][slot]

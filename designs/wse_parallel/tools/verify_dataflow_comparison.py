@@ -85,6 +85,16 @@ def audit_phases(result):
     indexed = {}
     counts = Counter()
     ends = result['iteration_end_ticks']
+    wave_handoff = result.get('hardware',{}).get('decode_layer_wave_handoff',False)
+    handoffs = defaultdict(list)
+    checked_waves = 0
+    for wave in result.get('decode_wave_profile',[]):
+        key = (wave['iteration'],wave['card'],wave['layer'])
+        it,card,layer = key
+        if not wave_handoff or not (0<=it<len(ends) and 0<=card<64 and 1<=layer<40):
+            errors.append(f'invalid decode handoff identity {key}')
+            continue
+        handoffs[key].append(wave)
     names = ['Attention ready-to-complete', 'MoE ready-to-complete',
              'dspark.lm_head ready-to-complete', 'target.lm_head ready-to-complete']
     for e in phases:
@@ -106,21 +116,48 @@ def audit_phases(result):
                 errors.append(f'{it}/{name}: {counts[it,name]} != {expected}')
         for card in range(64):
             previous = 0 if it == 0 else ends[it-1]
+            previous_ready = previous
             for layer in layers:
                 a = indexed.get((it, card, layer, names[0]))
                 m = indexed.get((it, card, layer, names[1]))
                 if a is None or m is None:
                     errors.append(f'missing layer phase {it}/{card}/{layer}')
                     continue
-                if not previous <= a['ready_tick'] <= a['complete_tick'] == m['ready_tick'] <= m['complete_tick']:
+                waves = handoffs.get((it,card,layer))
+                predecessor_visible = previous<=a['ready_tick']
+                if waves:
+                    # A layer can start as soon as its first residual tile is
+                    # committed. Every other tile still has its own producer.
+                    expected_rows = result['b_per_rank']*4
+                    wave_rows = sorted((w['first'],w['rows']) for w in waves)
+                    owner_end = waves[0]['owner_complete_tick']
+                    # Engram adds a gate after the preceding MoE before the
+                    # residual is consumed by Attention in layers 1 and 14.
+                    engram = layer in (1,14) and result['hardware'].get('engram_wave_handoff')
+                    predecessor_visible = (
+                        wave_rows==[(i,min(32,expected_rows-i)) for i in range(0,expected_rows,32)]
+                        and (previous<=owner_end if engram else previous==owner_end)
+                        and a['ready_tick']==min(w['residual_tick'] for w in waves)
+                        and owner_end==max(w['residual_tick'] for w in waves)
+                        and len({w['residual_event_id'] for w in waves})==len(waves)
+                        and all(w['owner_complete_tick']==owner_end and w['bank'] in (0,1)
+                                and 0<=w['residual_event_id']<=w['acquire_event_id']
+                                and previous_ready<=w['residual_tick']<=w['acquire_tick']<=a['complete_tick']
+                                for w in waves))
+                    checked_waves += len(waves)
+                if not (predecessor_visible and a['ready_tick'] <= a['complete_tick']
+                        == m['ready_tick'] <= m['complete_tick']):
                     errors.append(f'invalid layer dependency {it}/{card}/{layer}')
+                previous_ready = m['ready_tick']
                 previous = m['complete_tick']
             for layer, name in ((42, names[2]), (43, names[3])):
                 head = indexed.get((it, card, layer, name))
                 predecessor = indexed.get((it, card, 42 if layer == 42 else 39, names[1]))
                 if head and predecessor and head['ready_tick'] < predecessor['complete_tick']:
                     errors.append(f'head precedes MoE {it}/{card}/{layer}')
-    return {'events': len(phases), 'violations': errors,
+    if wave_handoff and checked_waves!=result.get('pipeline_stats',{}).get('decode_attention_waves'):
+        errors.append('incomplete decode handoff records')
+    return {'events': len(phases), 'violations': errors, 'decode_waves_checked': checked_waves,
         'counts': {f'{it}/{name}': count for (it, name), count in sorted(counts.items())},
         'semantics': 'ready-to-complete dependency envelopes include queueing, not resource busy slices'}
 

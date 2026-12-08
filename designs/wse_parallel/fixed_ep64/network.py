@@ -14,6 +14,7 @@ SPINE=LEAF+8
 GATE=SPINE+2
 SERVER_PORT=GATE+64
 EXTERNAL_PORTS=8
+CARDS_PER_SERVER=8
 
 def hbm_router(card,die):
     """Legacy mesh-HBM scenario only; direct-per-core workloads never call it."""
@@ -21,7 +22,7 @@ def hbm_router(card,die):
     return card*160+die*40+37
 
 @lru_cache(maxsize=65536)
-def path(source,target):
+def path(source,target,external_port=None):
     assert 0<=source<LEAF and 0<=target<LEAF
     c,d=source//160,target//160
     if c==d:
@@ -33,14 +34,18 @@ def path(source,target):
         edges.extend(route_in_die(at,target));return tuple(edges)
     source_port=source//40*40+39;target_port=target//40*40+39
     edges=list(route_in_die(source,source_port));edges.append((source_port,GATE+c))
-    if c//8==d//8:edges.append((GATE+c,GATE+d))
+    if c//CARDS_PER_SERVER==d//CARDS_PER_SERVER:edges.append((GATE+c,GATE+d))
     else:
         # Eight physical card ports feed eight SHARED server egress ports.
         # Each card can select all ports, but server capacity is not multiplied
-        # by its eight cards. Deterministic pairing, no topology/route search.
-        port=(c+d)%EXTERNAL_PORTS
-        a,b=SERVER_PORT+(c//8)*8+port,SERVER_PORT+(d//8)*8+port
-        r=SPINE+port//4
+        # by its eight cards. The default pairs ports with the same index.
+        port=(c+d)%EXTERNAL_PORTS if external_port is None else external_port
+        tx,rx=port if isinstance(port,tuple) else (port,port)
+        if not (0<=tx<EXTERNAL_PORTS and 0<=rx<EXTERNAL_PORTS and tx//4==rx//4):
+            raise ValueError('inter-server ports must attach to the same fabric router')
+        a,b=(SERVER_PORT+(card//CARDS_PER_SERVER)*EXTERNAL_PORTS+port
+             for card,port in ((c,tx),(d,rx)))
+        r=SPINE+tx//4
         edges.extend([(GATE+c,a),(a,r),(r,b),(b,GATE+d)])
     edges.append((GATE+d,target_port));edges.extend(route_in_die(target_port,target))
     return tuple(edges)

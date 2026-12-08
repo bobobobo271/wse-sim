@@ -3,6 +3,7 @@ import json,unittest
 from pathlib import Path
 from .workload import Workload
 from .mapping import GROUPS,MAIN,AUX,physical,slot_table,columns
+from .network import CARDS_PER_SERVER
 R=Path(__file__).resolve().parents[1]
 H=json.loads((R/'configs/fixed_ep64/hardware.json').read_text());M=json.loads((R/'configs/comparison/model.json').read_text())
 class Mapping(unittest.TestCase):
@@ -25,4 +26,24 @@ class Mapping(unittest.TestCase):
         self.assertFalse(any('/HBM/' in k for k in a.s.stats))
         self.assertEqual(a.ledger['probe']['FLOPs'],2*64*5120*2304)
         self.assertLessEqual(max(x['total'] for x in a.memory['per_core']),100000000)
+    def test_prefer_owner_server_preserves_logical_choices_and_resident_slots(self):
+        for draft,experts in ((False,384),(True,128)):
+            table={(x['card'],x['slot']):x for x in slot_table(draft)}
+            original_remote = preferred_remote = 0
+            for expert in range(experts):
+                owners = {card//CARDS_PER_SERVER for (card,_),value in table.items()
+                          if value['logical_expert']==expert}
+                for owner in range(64):
+                    server=owner//CARDS_PER_SERVER
+                    for row in range(2):
+                        before=physical(expert,owner,row,0,draft)
+                        after=physical(expert,owner,row,0,draft,prefer_owner_server=True)
+                        self.assertEqual(table[after]['logical_expert'],expert)
+                        if server not in owners:
+                            self.assertEqual(before,after)
+                        else:
+                            self.assertEqual(after[0]//CARDS_PER_SERVER,server)
+                        original_remote += before[0]//CARDS_PER_SERVER != server
+                        preferred_remote += after[0]//CARDS_PER_SERVER != server
+            self.assertEqual(original_remote-preferred_remote,64*CARDS_PER_SERVER*2)
 if __name__=='__main__':unittest.main()

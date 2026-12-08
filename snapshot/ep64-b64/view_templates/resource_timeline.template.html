@@ -74,14 +74,17 @@ const rowHeight = 26;
 const detailHint = '点击一个资源事件查看起止时间、等待和依赖。';
 const colors = {
   Cube:'#245bb4', Vec:'#00826f', SRAM:'#a45f13', MEM:'#834c9d',
-  HBM:'#bf473c', NoC:'#377a89', Interdie:'#a44173', Interconnect:'#775194', Network:'#59677a'
+  HBM:'#bf473c', 'HBM descriptor':'#986b28', NoC:'#377a89', Interdie:'#a44173', Interconnect:'#775194', Network:'#59677a'
 };
-for (const type of ['Cube','Vec','SRAM','MEM','HBM','NoC','Interdie','Interconnect']) {
+const names = {'MEM':'MEM 写回', 'HBM descriptor':'HBM 命令槽'};
+const types = ['Cube','Vec','SRAM','MEM','HBM','NoC','Interdie','Interconnect'];
+if (meta.paths.some(path => path.endsWith('/HBM descriptor'))) types.push('HBM descriptor');
+for (const type of types) {
   const marker = document.createElement('span');
   const swatch = document.createElement('i');
   swatch.className = 'swatch';
   swatch.style.background = colors[type];
-  marker.append(swatch, type === 'MEM' ? 'MEM 写回' : type);
+  marker.append(swatch, names[type] || type);
   $('legend').append(marker);
 }
 $('scope').textContent = meta.isolated ?
@@ -91,7 +94,7 @@ for (let i = 0; i < meta.layer_events.length; i++) $('layer').add(new Option('�
 let roots = [], rows = [], expanded = new Set(['Card 0']), selected = null, visibleHits = new Map();
 let lo = 0, hi = 1, minT = 0, maxT = 1, layer = 0, drag = null, requested = 0, frame = 0;
 const numeric = new Intl.Collator('en', {numeric:true});
-const order = ['Cube','Vec','SRAM','MEM'];
+const order = ['Cube','Vec','SRAM','MEM','HBM descriptor'];
 
 function makeTree(events) {
   const top = {children:new Map()};
@@ -152,7 +155,7 @@ function setRows() {
     arrow.className = 'arrow';
     const open = expanded.has(n.path);
     arrow.textContent = branch ? (open ? '▾' : '▸') : '';
-    const shownName = n.name === 'MEM' ? 'MEM · 写回' : n.name;
+    const shownName = names[n.name] || n.name;
     btn.append(arrow, shownName);
     if (branch) {
       btn.setAttribute('aria-expanded', open);

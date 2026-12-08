@@ -7,6 +7,7 @@ Native M8 is supported by tile_codegen.matmul's M<=16 layout.
 import math
 
 from .mapping import MAIN, align
+from .attention_reductions import INDEX_TOP_K
 
 
 def row_partitions(rows, lanes=16):
@@ -99,7 +100,8 @@ long-term cache. Key/value sharing is across heads of ONE query only.
             'release': 'attention output projection and mHC post complete'}
 
 
-def full_scan_index_layout(bank, workspace_bytes, positions, prefix, *, tiled_score=False):
+def full_scan_index_layout(bank, workspace_bytes, positions, prefix, *, tiled_score=False,
+                           packed_prefix_staging=False, mx_prefix=False, implicit_positions=False):
     """Bind two index waves to existing SRAM without overlapping lifetimes."""
     if not 0 < prefix <= positions:
         raise ValueError('full-scan overlap requires a visible immutable prefix')
@@ -110,6 +112,11 @@ def full_scan_index_layout(bank, workspace_bytes, positions, prefix, *, tiled_sc
     prefix_sram = align(math.ceil(prefix*128*2/workers))
     wave_workspace = align(candidate_row) + align(rows*5120*8)
     workspace_need = prefix_sram + 2*wave_workspace
+    if packed_prefix_staging:
+        packed_prefix = dict(offset=workspace_need,bytes=align(math.ceil(prefix/workers)*68))
+        workspace_need += packed_prefix['bytes']
+    if implicit_positions and positions != workers * INDEX_TOP_K:
+        raise ValueError('implicit positions require one full top-k shard per worker')
     privately_banked = dict(
         query=rows*32*128*2,
         private_keys=math.ceil(rows*(positions-prefix)*128*2/workers),
@@ -117,6 +124,14 @@ def full_scan_index_layout(bank, workspace_bytes, positions, prefix, *, tiled_sc
         local_candidates=math.ceil(rows*candidate_row/workers),
         score_tile=32*64*4,
     )
+    if implicit_positions:
+        # The merge reads the score table directly and reconstructs positions.
+        # It never writes a separate per-core list in the attention bank.
+        privately_banked.pop('local_candidates')
+    if mx_prefix:
+        # E4M3 values and one E8M0 scale per 32 values, kept separately
+        # from the BF16 query consumed by the mixed private key tile.
+        privately_banked['query_mx'] = rows*32*(128+4)
     if tiled_score:
         # Two windows of eight FP32 Cube results, reused after Vec consumes them.
         privately_banked['score_tile'] *= 2*8
@@ -133,7 +148,10 @@ def full_scan_index_layout(bank, workspace_bytes, positions, prefix, *, tiled_sc
     layout = dict(immutable_prefix_per_core=prefix_sram,
                 workspace_bank_offsets=[prefix_sram,prefix_sram+wave_workspace],
                 workspace_used=workspace_need,workspace_capacity=workspace_bytes,
-                bank_need=end,bank_capacity=bank['bank_stride_bytes'],bank_fields=bank_fields)
+                bank_need=end,bank_capacity=bank['bank_stride_bytes'],bank_fields=bank_fields,
+                implicit_positions=implicit_positions)
+    if packed_prefix_staging:
+        layout['packed_prefix_staging'] = packed_prefix
     if tiled_score:
         layout['score_head_weight_offsets'] = weights_offsets
     return layout

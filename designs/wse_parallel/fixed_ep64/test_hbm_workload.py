@@ -20,7 +20,7 @@ from unittest.mock import patch
 import numpy as np
 
 from .hbm_workload import DirectBaselineWorkload, DirectHBMWorkload, MXFP8_HIDDEN_ROW
-from .mapping import AUX, MAIN
+from .mapping import AUX, GROUPS, MAIN, packed
 from .workload import MHC_CORES
 
 
@@ -299,6 +299,66 @@ class HBMWorkload(unittest.TestCase):
                     self.assertLessEqual(event['decoded_panel_offset'] + event['bytes'], layout['peak_bytes'])
         self.assertEqual(*matrix_work)
         self.assertLess(unpack_work[1], unpack_work[0])
+
+    def test_balanced_expert_columns_match_resident_weights_and_cache_addresses(self):
+        hardware = dict(H, expert_decoded_panels=True, expert_balanced_columns=True)
+        w = DirectHBMWorkload(hardware, M, 512, True, 'gap_backfill', 'expert_streaming')
+        s = w.s
+        s.context = dict(iteration_id=1, layer_id=0)
+        ready = s.join('fixture.initial', [])
+        jobs = [dict(rows=32, deps=[ready]) for _ in range(3)]
+        done = w.expert(0, 0, 96, [ready], 0, input_jobs=jobs)
+        self.assert_trace_valid(w, done)
+        backing = {a['core']: a for a in w.allocations if a['tensor']=='0.slot0.gate'}
+        for lane,core in enumerate(GROUPS[0]):
+            self.assertEqual(backing[core]['valid_bytes'], packed(5120,144,'fp4'))
+            track = f'System/Cards/Card 0/Die 0/Core {core}/SRAM'
+            fills = [e for e in s.events if e['resource']==track
+                     and e['op_name']=='expert.gate.panel_cache_write']
+            columns = sorted({(e['n_offset'],e['n_size']) for e in fills})
+            self.assertEqual(columns, [(lane*144,64),(lane*144+64,64),(lane*144+128,16)])
+            intervals = sorted((e['decoded_panel_offset'], e['decoded_panel_offset']+e['bytes'])
+                               for e in fills)
+            layout = w.panel_cache_layout['offsets'][lane]
+            self.assertEqual(intervals[0][0], layout['expert.gate'])
+            self.assertTrue(all(a[1]==b[0] for a,b in zip(intervals,intervals[1:])))
+            self.assertEqual(intervals[-1][1]-intervals[0][0], 5120*144*2)
+            self.assertLessEqual(intervals[-1][1],layout['expert.down'])
+        for op in ('expert.gate', 'expert.up'):
+            self.assertEqual(w.ledger[op+'.panel_accumulate']['FLOPs'], 2*96*5120*2304)
+
+    def test_weight_prefetch_keeps_bank_and_operand_dependencies(self):
+        results = []
+        for prefetch in (False, True):
+            h = dict(H, expert_prefetch_panel_weights=prefetch)
+            w = DirectHBMWorkload(h, M, 512, True, 'gap_backfill', 'expert_streaming')
+            s = w.s
+            s.context = dict(iteration_id=1, layer_id=0)
+            arrivals = s.event('fixture.inputs', 'fixture/dispatch', [], ticks=10000)
+            bank_claim = s.event('fixture.bank', 'fixture/bank', [], ticks=20000)
+            outputs = []
+            done = w.expert(0, 0, 33, [bank_claim], 0,
+                            input_jobs=[dict(rows=rows, deps=[arrivals]) for rows in (32, 1)],
+                            tile_outputs=outputs)
+            self.assert_trace_valid(w, done)
+            first_gate = next(e for e in s.events if e['op_name'] == 'expert.gate.panel_packed_read')
+            first_down = next(e for e in s.events if e['op_name'] == 'expert.down.panel_packed_read')
+            a_load = next(e for e in s.events if e['op_name'] == 'expert.gate.panel_a_read')
+            self.assertGreaterEqual(first_gate['start_tick'], bank_claim.end)
+            self.assertGreaterEqual(first_down['start_tick'], bank_claim.end)
+            self.assertEqual(first_gate['ready_tick'] < a_load['ready_tick'], prefetch)
+            by_event_id = {e['event_id']: e for e in s.events}
+            for event in s.events:
+                if event['op_name'].endswith('.panel_accumulate'):
+                    operand_ops = {by_event_id[i]['op_name'].rsplit('.', 1)[-1]
+                                   for i in event['dependency_ids']}
+                    self.assertEqual(operand_ops, {'panel_a_read', 'panel_b_ready'})
+            self.assertEqual(len(outputs), 2)
+            results.append((done.end, dict(w.ledger), dict(w.direct_hbm.stats)))
+        self.assertLess(results[1][0], results[0][0])
+        self.assertEqual(results[0][1], results[1][1])
+        for key in ('read_bytes', 'write_bytes'):
+            self.assertEqual(results[0][2][key], results[1][2][key])
 
     def test_up_cache_fits_tail_and_reuses_only_current_layer_panels(self):
         h = dict(H,expert_decoded_panels=True,expert_up_panel_cache=True)

@@ -68,13 +68,41 @@ def pack_arrivals(buckets, tile_rows=32, *, physical_offsets=None, append_claims
     return jobs,owners
 
 
+
+def stream_return_fragments(row_offset, row_groups, tile_outputs, tile_rows=32):
+    """Produce each contiguous row range with its actual producer and readers."""
+    fragments = []
+    first = 0
+    while first < len(row_groups):
+        offset = row_offset+first
+        count = min(tile_rows-offset%tile_rows,len(row_groups)-first)
+        mask = 0
+        for group in row_groups[first:first+count]:
+            mask |= 1 << group
+        fragments.append((offset,count,tile_outputs[offset//tile_rows],mask))
+        first += count
+    return fragments
+
+
+def return_fragment_key(bucket, fragment):
+    """Keep a direct fragment distinct from an unsplit relay bucket."""
+    if len(bucket)==3:
+        return (*bucket,-1,fragment)
+    return (*bucket,fragment)
+
 def route_ready_groups(responses, shared, token_count, tile_rows):
     """Each response publishes a complete bucket and identifies its consumers.
 
     The mask is indexed by owner-local token block. Any block touched by a
     bucket waits for that bucket. Unrelated blocks can consume earlier buckets.
     """
-    groups = [[shared] for _ in range((token_count+tile_rows-1)//tile_rows)]
+    count = (token_count+tile_rows-1)//tile_rows
+    if isinstance(shared,tuple):
+        if len(shared) != count:
+            raise ValueError('shared expert must publish one completion per token group')
+        groups = [[done] for done in shared]
+    else:
+        groups = [[shared] for _ in range(count)]
     for mask, done in responses:
         assert 0 < mask < (1 << len(groups))
         while mask:

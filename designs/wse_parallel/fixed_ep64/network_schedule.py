@@ -50,7 +50,7 @@ def install_independent_tree_schedule(scheduler):
             groups.setdefault(root(i), []).append(i)
         return tuple(tuple(group) for group in groups.values())
 
-    def tree(messages, deps, name, *, broadcast=False, collective=False):
+    def tree(messages, deps, name, *, broadcast=False, collective=False, distinct_sources=False):
         messages = tuple((a, b, n) for a, b, n in messages if n > 0)
         deps = tuple(deps)
         stats['calls'] += 1
@@ -58,7 +58,8 @@ def install_independent_tree_schedule(scheduler):
         stats['components'] += len(groups)
         stats['max_components'] = max(stats['max_components'], len(groups))
         if len(groups) <= 1:
-            return original(messages, deps, name, broadcast=broadcast, collective=collective)
+            return original(messages, deps, name, broadcast=broadcast, collective=collective,
+                            distinct_sources=distinct_sources)
         stats['partitioned_calls'] += 1
         completions = []
         parent = stats['calls']
@@ -69,7 +70,8 @@ def install_independent_tree_schedule(scheduler):
                 scheduler.context.update(tree_parent_id=parent, tree_component_index=index,
                                          tree_component_count=len(groups))
                 completions.append(original(tuple(messages[i] for i in group), deps, name,
-                                            broadcast=broadcast, collective=collective))
+                                            broadcast=broadcast, collective=collective,
+                                            distinct_sources=distinct_sources))
         finally:
             for key in metadata:
                 scheduler.context.pop(key, None)

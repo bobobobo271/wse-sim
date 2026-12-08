@@ -140,6 +140,7 @@ class Program:
         element_bytes=4,
         layout=22,
         stride_bytes=None,
+        destination=0,
     ):
         physical_cols = 1 << (cols - 1).bit_length() if layout == 0 else cols
         capacity = self.capacity(rows, physical_cols, element_bytes, layout)
@@ -157,7 +158,7 @@ class Program:
         self.emit("OP_BIOR", RegDst=0, RegSrc0=11, RegSrc1=17, RegSrc2=0)
         if not layout:
             self.emit("OP_B_DIM_LB2", RegSrc=0, uimm17=physical_cols)
-        self.binder(capacity)
+        self.binder(capacity, destination=destination)
         self.end()
 
     def store(

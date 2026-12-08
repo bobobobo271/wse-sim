@@ -9,6 +9,7 @@ from heapq import heappop, heappush
 
 from .direct_hbm import install_direct_hbm
 from .mapping import GROUPS, MAIN, AUX, align, columns
+from .network import CARDS_PER_SERVER
 from comparison.topology import router
 from comparison.scheduler import split
 
@@ -149,32 +150,57 @@ class HBMDirectMixin:
     def expert_output_store(self,card,slot,nbytes,deps,**meta):
         return self.s.direct_write(card,[(GROUPS[slot][0],nbytes)],deps,'expert.output_spool_write',physical_slot=slot,**meta)
 
-    def _acquire(self,card,core,deps,nbytes):
-        self.comm_release.check(nbytes)
+    def _acquire(self,card,core,deps,nbytes,*,comm_pool=None):
+        pool = self.comm_release if comm_pool is None else comm_pool
+        pool.check(nbytes)
         self.direct_staging_stats['max_buffer_bytes']=max(self.direct_staging_stats['max_buffer_bytes'],nbytes)
-        old=self.comm_release.get((card,core))
+        old=pool.get((card,core))
         if old is not None:self.direct_staging_stats['buffer_reuses']+=1
         return [*deps,*([old] if old is not None else [])]
 
-    def _network(self,src,src_core,dst,dst_core,nbytes,deps,name,*,burst_payload_bytes=0,**meta):
+    def _network(self,src,src_core,dst,dst_core,nbytes,deps,name,*,burst_payload_bytes=0,
+                 launch_deps=(),comm_pool=None,**meta):
         """Real SRAM read, routed transfer, real destination SRAM write."""
         s=self.s
         source=s.memory(src,nbytes,deps,name+'.source_sram_read',hbm=False,core=src_core,**meta)
+        buffered_return = (name=='moe.peer_return_transfer' and self.h.get('moe_buffered_return_switch')
+                           and src//CARDS_PER_SERVER!=dst//CARDS_PER_SERVER)
+        if (name=='moe.peer_return_transfer' and self.h.get('moe_return_head_gate')
+                and src//CARDS_PER_SERVER!=dst//CARDS_PER_SERVER):
+            buffered_return = True
+        launch = [source] if buffered_return else [source,*launch_deps]
+        destination_deps = launch_deps if buffered_return else ()
         origin,destination=router(src,src_core),router(dst,dst_core)
+        return_retirement = name=='moe.peer_return_transfer' and self.h.get('moe_return_source_retirement')
+        dispatch_retirement = name in ('moe.dispatch','moe.relay_uplink') and self.h.get('moe_dispatch_source_retirement')
+        early_retirement = return_retirement or dispatch_retirement
         if burst_payload_bytes and nbytes > burst_payload_bytes:
-            bursts = []
+            bursts,retirements = [],[]
             for offset in range(0,nbytes,burst_payload_bytes):
                 size = min(burst_payload_bytes,nbytes-offset)
-                bursts.append(s.transfer(origin,destination,size,[source],name,
-                              return_burst_offset=offset,return_burst_bytes=size,**meta))
+                done = s.transfer(origin,destination,size,launch,name,
+                                  source_retirement=early_retirement,
+                                  destination_deps=destination_deps,
+                                  return_burst_offset=offset,return_burst_bytes=size,**meta)
+                if early_retirement:
+                    done,retired = done
+                    retirements.append(retired)
+                bursts.append(done)
             wire = s.join(name+'.all_bursts_visible',bursts)
+            source_done = s.join(name+'.all_source_bursts_retired',retirements) if early_retirement else wire
             self.direct_staging_stats['network_segmented_bursts'] = (
                 self.direct_staging_stats.get('network_segmented_bursts',0)+len(bursts))
         else:
-            wire=s.transfer(origin,destination,nbytes,[source],name,**meta)
+            done=s.transfer(origin,destination,nbytes,launch,name,source_retirement=early_retirement,
+                            destination_deps=destination_deps,**meta)
+            wire,source_done = done if early_retirement else (done,done)
         received=s.memory(dst,nbytes,[wire],name+'.destination_sram_write',hbm=False,core=dst_core,**meta)
         self.direct_staging_stats['network_payload_bytes']+=nbytes
-        self.comm_release[src,src_core]=wire
+        pool = self.comm_release if comm_pool is None else comm_pool
+        pool[src,src_core]=source_done
+        if early_retirement:
+            key = 'dispatch_source_retirement_lead_ticks' if dispatch_retirement else 'source_retirement_lead_ticks'
+            self.direct_staging_stats[key] = self.direct_staging_stats.get(key,0)+wire.end-source_done.end
         return received
 
     def _distribute(self,card,source,nbytes,deps,name,broadcast=False):
@@ -270,17 +296,93 @@ class HBMDirectMixin:
             wait=self._acquire(owner,send_core,[*deps,source_spool],wire)
             wait=self._acquire(dest,root,wait,wire)
             staged=s.direct_read(owner,[(send_core,data)],wait,'moe.dispatch_source_read',**info)
-            arrival=self._network(owner,send_core,dest,root,wire,[staged],'moe.dispatch',**info)
-            commit_deps = [arrival]
-            if append:
-                if claim is None:
-                    claim = self.reserve_expert_inbox(owner,dest,slot,root,count,arrival,
-                                                      window=meta.get('dispatch_window'))
-                commit_deps.append(claim)
-                info['append_claim_id'] = claim.id
-            stored=s.direct_write(dest,[(root,data)],commit_deps,'moe.dispatch_spool_write',**info)
-            self.comm_release[dest,root]=stored;out.append(stored)
+            stored,claim = self._dispatch_chunk_store(dest,count,data,wire,staged,append,claim,info)
+            out.append(stored)
         return s.join('moe.dispatch_bucket_visible',out or deps)
+
+    def _dispatch_chunk_store(self,dest,count,data,wire,staged,append,claim,info):
+        s = self.s
+        deps,claim = self._dispatch_chunk_receive(dest,count,wire,staged,append,claim,info)
+        root = info['destination_core']
+        stored = s.direct_write(dest,[(root,data)],deps,'moe.dispatch_spool_write',**info)
+        self.comm_release[dest,root] = stored
+        return stored,claim
+
+    def _dispatch_chunk_receive(self,dest,count,wire,staged,append,claim,info):
+        owner,send_core,root,slot = (info[k] for k in
+            ('owner_card','source_core','destination_core','physical_slot'))
+        arrival = self._network(owner,send_core,dest,root,wire,[staged],'moe.dispatch',**info)
+        deps = [arrival]
+        if append:
+            if claim is None:
+                claim = self.reserve_expert_inbox(owner,dest,slot,root,count,arrival,
+                                                  window=info.get('dispatch_window'))
+            deps.append(claim)
+            info['append_claim_id'] = claim.id
+        return deps,claim
+
+    def moe_dispatch_source_batch(self,owner,packets):
+        """Use one HBM read for complete MXFP8 buckets on distinct sender SRAM ports."""
+        assert self.fp8_spools is not None and 2<=len(packets)<=4
+        s = self.s
+        append = self.h.get('moe_receiver_append',False)
+        chunks,reads,wait,ranges = [],[],[],[]
+        for dest,slot,count,routed,packed,meta in packets:
+            root,send_core = GROUPS[slot][0],self._moe_aux_endpoint(dest,slot)
+            data,wire = count*MXFP8_HIDDEN_ROW,count*(MXFP8_HIDDEN_ROW+8)
+            info = dict(meta,physical_slot=slot,owner_card=owner,input_rows=count,
+                        bucket_row_offset=0,source_tensor='owner_mxfp8_spool',source_card=owner,
+                        source_core=send_core,destination_core=root)
+            if append:
+                info.pop('input_row_offset')
+            wait.extend(self._acquire(owner,send_core,[routed,packed],wire))
+            wait.extend(self._acquire(dest,root,[],wire))
+            chunks.append((dest,count,data,wire,info))
+            reads.append((send_core,data))
+            ranges.append((dest,slot,send_core,count,info['source_wave_mask'],info.get('dispatch_window')))
+        assert len({core for core,_ in reads})==len(reads)
+        staged = s.direct_read(owner,reads,wait,'moe.dispatch_source_read',
+                               owner_card=owner,dispatch_read_ranges=tuple(ranges))
+        if self.h.get('moe_dispatch_pair_store_hbm') and len(chunks)==2 and chunks[0][0]==chunks[1][0]:
+            return self._dispatch_pair_store(chunks,staged,append)
+        visible = []
+        for dest,count,data,wire,info in chunks:
+            stored,_ = self._dispatch_chunk_store(dest,count,data,wire,staged,append,None,info)
+            visible.append(s.join('moe.dispatch_bucket_visible',[stored]))
+        return visible
+
+    def _dispatch_pair_store(self,chunks,staged,append):
+        """Keep both receive slots leased while looking for a joint commit."""
+        s = self.s
+        dest = chunks[0][0]
+        pending = []
+        for _,count,data,wire,info in chunks:
+            deps,_ = self._dispatch_chunk_receive(dest,count,wire,staged,append,None,info)
+            pending.append(((info['destination_core'],data),deps,info))
+        sources = [src for src,_,_ in pending]
+        assert sources[0][0]!=sources[1][0]
+        deps = tuple(dict.fromkeys(d for _,wait,_ in pending for d in wait))
+        single = [self.direct_hbm.service_window(dest,[src],max(d.end for d in wait))[1]
+                  for src,wait,_ in pending]
+        _,joint_end = self.direct_hbm.service_window(dest,sources,max(d.end for d in deps))
+        guard = self.h['hbm_first_ticks']+self.h['sram_first_ticks']
+        extra = joint_end-min(single)
+        if extra<=guard:
+            ranges = tuple((core,info['physical_slot'],info.get('dispatch_window'),
+                            info.get('append_claim_id'),info.get('input_row_offset'),size)
+                           for (core,size),_,info in pending)
+            stored = s.direct_write(dest,sources,deps,'moe.dispatch_spool_write',
+                owner_card=pending[0][2]['owner_card'],dispatch_store_ranges=ranges)
+            commits = (stored,stored)
+            self.pipeline_stats['dispatch_hbm_store_pairs'] += 1
+            self.pipeline_stats['dispatch_hbm_store_max_extra_ticks'] = max(
+                self.pipeline_stats['dispatch_hbm_store_max_extra_ticks'],extra)
+        else:
+            commits = tuple(s.direct_write(dest,[src],wait,'moe.dispatch_spool_write',**info)
+                            for src,wait,info in pending)
+        for (core,_),stored in zip(sources,commits,strict=True):
+            self.comm_release[dest,core] = stored
+        return [s.join('moe.dispatch_bucket_visible',[stored]) for stored in commits]
 
     def moe_return(self,dest,slot,owner,count,deps,**meta):
         s=self.s;root=GROUPS[slot][0];out=[]
@@ -329,18 +431,37 @@ class HBMDirectMixin:
     def shared_return(self,card,q,dep):
         return self.fetch_to(card,q*5120*2,[dep],'shared.combine_input_read',MAIN)
 
-    def engram_lookup(self,card,dest,rows,deps):
-        s=self.s;service=AUX[2*(card%4)];out=[]
-        rows_per_chunk=self.comm_release.stride//264;assert rows_per_chunk>0
+    def engram_lookup(self,card,dest,rows,deps,*,spool_offset=None):
+        s = self.s
+        request_core = AUX[2*(dest%4)+1] if spool_offset is not None else AUX[0]
+        service = AUX[2*(card%4)+(spool_offset is not None)]
+        out = []
+        dedicated = getattr(self,'engram_comm_release',None) if spool_offset is not None else None
+        pool = self.comm_release if dedicated is None else dedicated
+        rows_per_chunk=pool.stride//264;assert rows_per_chunk>0
         for offset in range(0,rows,rows_per_chunk):
             count=min(rows_per_chunk,rows-offset);size=count*264
             info=dict(owner_card=card,table_owner_card=dest,table_row_offset=offset,table_rows=count,
-                      source_core=AUX[0],service_core=service)
-            wait=self._acquire(card,AUX[0],deps,size);wait=self._acquire(dest,service,wait,size)
-            request=self._network(card,AUX[0],dest,service,count*8,wait,'engram.lookup_request',**info)
+                      source_core=request_core,service_core=service)
+            wait=self._acquire(card,request_core,deps,size,comm_pool=pool)
+            wait=self._acquire(dest,service,wait,size,comm_pool=pool)
+            if dedicated is not None:
+                base = self.memory['engram_lookup_sram']['base_by_core']
+                info['engram_request_slot_offset_bytes'] = base[request_core]+pool.stride*pool.selected[card,request_core]
+                info['engram_service_slot_offset_bytes'] = base[service]+pool.stride*pool.selected[dest,service]
+            request=self._network(card,request_core,dest,service,count*8,wait,'engram.lookup_request',
+                                  comm_pool=pool,**info)
             read=s.direct_read(dest,[(service,size)],[request],'engram.table_rows',**info)
-            returned=self._network(dest,service,card,AUX[0],size,[read],'engram.row_return',**info)
-            out.append(self._distribute(card,AUX[0],size,[returned],'engram.input_to_main',broadcast=True))
+            returned=self._network(dest,service,card,request_core,size,[read],'engram.row_return',
+                                   comm_pool=pool,**info)
+            if spool_offset is None:
+                stored = self._distribute(card,request_core,size,[returned],'engram.input_to_main',broadcast=True)
+            else:
+                stored = s.direct_write(card,[(request_core,size)],[returned],'engram.prefetch_packed_commit',
+                                        **info,spool_offset_bytes=spool_offset+offset*264,
+                                        logical_row_first=dest+offset*64,logical_row_stride=64)
+                pool[card,request_core] = stored
+            out.append(stored)
         return s.join('engram.lookup_rows_ready',out or deps)
 
     def engram_delivery(self,card,q,responses):return responses

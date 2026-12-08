@@ -10,9 +10,32 @@ import numpy as np
 from .attention_dataflow import (row_partitions, projection_exchange, output_exchange,
                                  attention_bank_layout, full_scan_index_layout, swa_verification_layout)
 from .index_score import shard_panels
+from .hbm_workload import DirectHBMWorkload
+from .mapping import GROUPS
+from .test_hbm_workload import H, M
 
 
 class AttentionDataflow(unittest.TestCase):
+    def test_row_multicast_keeps_the_tail_and_fits_the_existing_projection_bank(self):
+        w = DirectHBMWorkload(dict(H),M,512,True,pipeline_policy='expert_streaming')
+        s = w.s
+        s.context = dict(iteration_id=1,layer_id=0)
+        available = s.event('fixture.av','fixture/matrix',ticks=1000)
+        done = w.attention_row_multicast(0,GROUPS[0],19,1,available)
+        reads = [e for e in s.events if e['op_name']=='attention.row_multicast_source_read']
+        writes = [e for e in s.events if e['op_name']=='attention.row_multicast_projection_write']
+        edges = [e for e in s.events if e['op_name']=='attention.row_multicast']
+        self.assertEqual([e['bytes'] for e in reads],[2*8192]*3+[8192]*13)
+        self.assertEqual([e['bytes'] for e in writes],[19*8192]*16)
+        self.assertTrue(all(e['ready_tick']>=available.end for e in reads))
+        self.assertTrue(all(e['ready_tick']>=max(r['end_tick'] for r in reads) for e in edges))
+        self.assertTrue(all(e['ready_tick']>=max(r['end_tick'] for r in edges) for e in writes))
+        fields = w.attention_layout['fields']
+        bank = w.attention_layout['bank_stride_bytes']
+        self.assertEqual({e['staging_offset_bytes'] for e in writes},
+                         {bank+fields['projection_input_bf16']['offset']})
+        self.assertLessEqual(max(s.free.values()),done.end)
+
     def test_index_tiles_keep_only_completely_shared_keys(self):
         layout = full_scan_index_layout(attention_bank_layout(),4000000,65536,63488,tiled_score=True)
         self.assertEqual(shard_panels(65536,63488),(True,)*7+(False,))

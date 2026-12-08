@@ -26,6 +26,30 @@ def byte_counts(s):
 
 
 class IndependentTrees(unittest.TestCase):
+    def test_tree_plan_cache_keeps_events_and_live_arbitration_identical(self):
+        records = []
+        for size in (0,8):
+            s = Scheduler(dict(H,tree_plan_cache_entries=size),True,'gap_backfill')
+            resources(s)
+            s.context = dict(iteration_id=1)
+            message = [(0,3,53),(0,4,53),(1,4,105)]
+            for ready in (777,318,777,60000,328):
+                s.tree(iter(message),[Done(-1,ready)],'tree',broadcast=True,collective=True,distinct_sources=True)
+                s.transfer(0,3,123,[Done(-1,ready)],'competing')
+            records.append((s.events,dict(s.stats),dict(s.free),s.count))
+            if size:
+                self.assertEqual(s.tree_plan_cache.cache_info().hits,4)
+        self.assertEqual(*records)
+
+    def test_distinct_multicast_blocks_preserve_packet_padding_on_shared_links(self):
+        s = scheduler(True)
+        done = s.tree([(0,2,52),(0,3,52),(1,3,53)], [Done(-1,321)], 'multicast',
+                      broadcast=True,collective=True,distinct_sources=True)
+        edges = {tuple(e['modeled_link']):(e['payload_bytes'],e['bytes'])
+                 for e in s.events if e['op_name']=='multicast'}
+        self.assertEqual(edges,{(0,1):(52,64),(1,2):(105,192),(2,3):(105,192)})
+        self.assertLessEqual(max(s.free.values()),done.end)
+
     def test_disjoint_branch_releases_early_and_retains_join(self):
         # One 52B local branch and one 1MB independent die branch. The second
         # ready transfer may use the first branch before the large one drains.
