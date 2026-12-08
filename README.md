@@ -2,11 +2,13 @@
 
 ## 最新 64 卡 Decode 与泳道图
 
-64 卡各处理 64 个请求，128K 上下文，无预热运行完整一步。WSE-lite 预测时延为 **59.359 ms**，每卡 **3,504.1 token/s**。DeepInfer 950DT 同批量官方曲线约为 **8,373.8 token/s/card**。两边均按每请求每步 3.25 个 token 折算。
+64 卡各处理 64 个请求，128K 上下文，无预热运行完整一步。WSE-lite 预测时延为 **40.582 ms**，每卡 **5,125.4 token/s**。DeepInfer 950DT 同批量官方曲线约为 **8,373.8 token/s/card**。两边均按每请求每步 3.25 个 token 折算。
 
 - [前五层可展开硬件泳道](resource_timeline.html)展示 Card 0 的 Die、Core、Cube、Vec、SRAM 和相关链路。下载 HTML 即可离线查看。
 - [前五层 64 卡阶段总览](front5_timeline.html)展示各卡的 Attention 与 MoE 阶段，可按层、按卡查看。
-- [对比报告](snapshot/ep64-b64/comparison.zh.md) · [完整运行摘要](snapshot/ep64-b64/summary.json) · [验收记录](snapshot/ep64-b64/verification.json) · [复现命令](designs/wse_parallel/fixed_ep64/README.md#b64-完整一步及同轮前五层泳道)
+- [对比报告](snapshot/ep64-b64/latest/comparison.zh.md) · [完整运行摘要](snapshot/ep64-b64/latest/summary.json) · [验收记录](snapshot/ep64-b64/latest/verification.json) · [复现命令](designs/wse_parallel/fixed_ep64/README.md#b64-完整一步及同轮前五层泳道)
+
+每次推送 `wse-sim_vs_950DT` 时，核对仓库根目录的两份 HTML 是否来自同一次最新已验收的 B64 完整步。如果有新结果，从仓库根目录运行 `python3 snapshot/ep64-b64/publish_views.py <运行目录>`，将两份 HTML 和 `snapshot/ep64-b64/latest/` 一起提交。
 
 ## 八卡仿真框架
 

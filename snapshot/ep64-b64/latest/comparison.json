@@ -1,0 +1,71 @@
+{
+  "wse_lite": {
+    "step_ms": 40.58199381818182,
+    "tokens_s_user": 80.08477884455033,
+    "tokens_s_card": 5125.425846051221,
+    "host_seconds": 6848.130111583509,
+    "mode": "cold discrete-event simulation"
+  },
+  "deepinfer_950dt": {
+    "step_ms_inferred": 24.784172661870507,
+    "tokens_s_user": 131.1320754716981,
+    "tokens_s_card": 8373.831775700935,
+    "mode": "official figure digitized"
+  },
+  "step_ms_gap": 15.797821156311315,
+  "step_latency_ratio": 1.6374157157408629,
+  "user_tps_behind_percent": 38.92815426242924,
+  "card_tps_behind_percent": 38.7923475973794,
+  "950dt_over_wse_card_tps": 1.6337826411345668,
+  "draft_all_cards_done_ms": 8.318418984848485,
+  "target_first_card_ready_ms": 7.720478893939394,
+  "target_layer39_all_cards_done_ms": 38.77514540909091,
+  "final_drain_after_layer39_last_card_ms": 1.806848409090911,
+  "front5_envelope_ms": 3.9839127575757587,
+  "reference_b64": {
+    "b_per_dp": 64,
+    "batch_total": 4096,
+    "tokens_per_s_per_user": 131.1320754716981,
+    "tokens_per_s_per_card": 8373.831775700935,
+    "pixel": [
+      562,
+      333
+    ],
+    "x_error_bound": 0.6289308176100629,
+    "y_error_bound": 37.38317757009346,
+    "y_over_x_crosscheck": 63.857997713978364
+  },
+  "reference_source": {
+    "deepinfer_commit": "700814822b63fd04b73146b7deb346380cd90351",
+    "files_sha256": {
+      "README.md": "3108aa9f990376a6b75d6635851c8ee9c0b24756b4873c58de12daaba57b368a",
+      "examples/README.md": "605fd6b5fa4fa5c99f9a088cfc9a6979bef9cb23edd3778bc23a917912f5f9cb",
+      "examples/benchmark.py": "8c6715e6a45bc9474dd9687e2079b5b9cf81eb59a4d3a9abb29df901f66360cc",
+      "examples/sweep/run_sweep.sh": "e9e2b22ac1f488acbb6c08354acc2c31960cafb53372c99aabbc2264c30ed800",
+      "examples/sweep/plot_pareto.py": "c2baaa408c7a8782bad16ea7dbd2d762f9f320cd722afc78b3668306e9a04e61",
+      "doc/images/decode_pareto_ascend.png": "844d41b60f75b214ba53ed579afbb06baf68ec30d4d8b2e14534ef0ec9049970",
+      "deepinfer/model_executor/models/mtp/dflash.py": "7d97d4ff6d80fa540d8eb4be902bed358427e15b2606a43b3973e9db458c5894",
+      "deepinfer/worker/cache_engine.py": "479e19368b88360d6680f75de02eb01c474b9555d0669e10b1824ae359d47410"
+    },
+    "model_revision": "08c8657f02291e11b6f6b63e0e16014f8e748518",
+    "nextn": 3,
+    "target_query_positions": 4,
+    "draft_layers": 3,
+    "draft_query_positions": 3,
+    "acceptance": 0.75,
+    "tau": 3.25,
+    "context_len": 131072,
+    "shared_prefix_len": 126976,
+    "private_suffix_len": 4096,
+    "reference_backbone_redundant_experts": 64,
+    "reference_draft_redundant_experts": 64,
+    "reference_cp": 1,
+    "reference_ep": 64,
+    "reference_attention_dp": 64,
+    "reference_points": "digitized official PNG, not raw benchmark logs",
+    "numeric_validation": false
+  },
+  "official_plot_sha256": "844d41b60f75b214ba53ed579afbb06baf68ec30d4d8b2e14534ef0ec9049970",
+  "digitized_reference_sha256": "f2a3d4ea01a318761cb5dd4b82ee548f9a1eab3af891c9d08d6b8357db586cca",
+  "summary_sha256": "be962f1700b1667a1405feb34983a20b5720a91f0aa913770ce2040e274a631d"
+}
