@@ -72,7 +72,10 @@ def render(run, templates, *, hide_pe=False):
             not 0<=e[3]<e[4]<=summary['model_ticks'] for e in events):
         raise ValueError('Incomplete or invalid phase events')
     full_step = summary.get('full_step', False)
+    no_hbm = summary['hardware'].get('no_hbm', False)
     heading = '完整一步 __STEP_MS__ ms' if full_step else 'Matmul 分块 · 前五层 __STEP_MS__ ms'
+    if no_hbm:
+        heading = '无 HBM · 前五层 __STEP_MS__ ms'
     zero = '以完整 Decode 步的开始为零点' if full_step else '以主干第 0 层运行开始为零点'
     phase = runpy.run_path(str(templates/'render_front5_timeline.py'))['PAGE']
     phase = (phase.replace('完整一步 __STEP_MS__ ms',heading)
@@ -98,6 +101,37 @@ def render(run, templates, *, hide_pe=False):
     hw = (templates/'resource_timeline.template.html').read_text()
     if not full_step:
         hw = hw.replace('时间零点为完整 Decode 开始','时间零点为主干第 0 层运行开始')
+    if no_hbm:
+        meta['ssd_requests'] = {str(row['query_first']): row for row in summary['no_hbm']['host_requests']
+                                if row['card'] == 0}
+        meta['engram_hot_waves'] = [row for row in summary['no_hbm'].get('engram_hot_waves',())
+                                    if row['card'] == 0]
+        hw = (hw.replace("const types = ['Cube','Vec','SRAM','MEM','HBM','NoC','Interdie','Interconnect'];",
+                         "Object.assign(colors, {SSD:'#bf473c', Gather:'#986b28', H2D:'#4566bb'});\n"
+                         "const types = ['Cube','Vec','SRAM','SSD','Gather','H2D','NoC','Interdie','Interconnect'];")
+                .replace("new Set(['Card 0'])", "new Set(['Card 0','Card 0/Host'])")
+                .replace('· 硬件泳道', '· 无 HBM · 硬件泳道'))
+        hw = hw.replace('<div class="legend" id="legend"></div>', '''
+<div class="legend" id="legend"></div>
+<details>
+  <summary>Card 0 · Engram 查表搬运批次</summary>
+  <div id="ssd-requests"></div>
+</details>''')
+        hw = hw.replace("const scroll = $('scroll')", '''
+const ssd = $('ssd-requests');
+for (const wave of meta.engram_hot_waves.length ? meta.engram_hot_waves : Object.values(meta.ssd_requests)) {
+  const row = document.createElement('p');
+  const request = meta.ssd_requests[wave.query_first];
+  const hits = wave.hot_rows === undefined ? '' : ' · SRAM 热行 ' + wave.hot_rows + ' · SSD 冷行 ' + wave.cold_rows;
+  const disk = request ? ' · ' + request.pages + ' 个冷页 · SSD ' + request.physical_bytes.toLocaleString() + ' B' +
+    ' · H2D ' + request.payload_bytes.toLocaleString() + ' B · SSD 完成 ' +
+    (request.ssd_end_tick / 66000000).toFixed(6) + ' ms · H2D 完成 ' +
+    (request.h2d_end_tick / 66000000).toFixed(6) + ' ms' : '';
+  row.textContent = '查询 ' + wave.query_first + '–' + (wave.query_first + 31) + hits + disk +
+    ' · SRAM 就绪 ' + (wave.sram_ready_tick / 66000000).toFixed(6) + ' ms';
+  ssd.append(row);
+}
+const scroll = $('scroll')''')
     hw = (hw
             .replace('独立第 0 层 Perfetto 文件','硬件采集清单')
             .replace('../../layer0_trace/layer0_card0.pftrace','front5_resource_capture/manifest.json')

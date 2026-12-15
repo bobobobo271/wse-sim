@@ -10,6 +10,32 @@ from .mapping import MAIN, align
 from .attention_reductions import INDEX_TOP_K
 
 
+def distributed_qa_workers():
+    """Place five N64 query projections on each die."""
+    return tuple(core for lane,core in enumerate(MAIN) if lane%32 in (2,10,18,21,28))
+
+
+def multicast_qa(w, card, layer, rows, ready):
+    """Make the actual BF16 column shards available at their consumers."""
+    layout = w.attention_layout
+    field = layout['fields']['projection_input_bf16']
+    bank = w.s.context['attention_buffer_bank']
+    # Wo_a can start on one group while another still reads Q_a. Its
+    # 4096-column input starts at the bottom; put Q_a at the opposite end.
+    # A full-width Wo_b multicast acquires the field only after all groups.
+    capacity = 32*1280*2
+    assert 32*4096*2+capacity <= field['bytes']
+    offset = bank*layout['bank_stride_bytes']+field['offset']+field['bytes']-capacity
+    sources = tuple((shard['core'],tuple(shard['columns'])) for shard in
+                    w.weights[f'{layer}.q_a']['shards'] if shard['columns'])
+    parts = [(core,rows*2*sum(valid for _,valid,_ in columns)) for core,columns in sources]
+    assert sum(size for _,size in parts) == rows*1280*2 <= capacity
+    return w.direct_hbm.copy(
+        card,[(source,target,size) for source,size in parts for target in MAIN],
+        [ready],'attention.q_a_multicast','query_a',multicast=True,copy_local=True,
+        staging_offset_bytes=offset,output_columns_by_source=sources)
+
+
 def row_partitions(rows, lanes=16):
     if not 1 <= rows <= 32 or not 1 <= lanes <= 16:
         raise ValueError('attention wave requires 1..32 rows and 1..16 lanes')
@@ -101,7 +127,8 @@ long-term cache. Key/value sharing is across heads of ONE query only.
 
 
 def full_scan_index_layout(bank, workspace_bytes, positions, prefix, *, tiled_score=False,
-                           packed_prefix_staging=False, mx_prefix=False, implicit_positions=False):
+                           packed_prefix_staging=False, mx_prefix=False, implicit_positions=False,
+                           mx_tail=False):
     """Bind two index waves to existing SRAM without overlapping lifetimes."""
     if not 0 < prefix <= positions:
         raise ValueError('full-scan overlap requires a visible immutable prefix')
@@ -129,9 +156,13 @@ def full_scan_index_layout(bank, workspace_bytes, positions, prefix, *, tiled_sc
         # It never writes a separate per-core list in the attention bank.
         privately_banked.pop('local_candidates')
     if mx_prefix:
-        # E4M3 values and one E8M0 scale per 32 values, kept separately
-        # from the BF16 query consumed by the mixed private key tile.
+        # E4M3 values and one E8M0 scale per 32 values.
         privately_banked['query_mx'] = rows*32*(128+4)
+    if mx_tail:
+        if not mx_prefix:
+            raise ValueError('packed index tail requires MX prefix scoring')
+        privately_banked.pop('query')
+        privately_banked['private_keys'] = math.ceil(rows*(positions-prefix)*(128+4)/workers)
     if tiled_score:
         # Two windows of eight FP32 Cube results, reused after Vec consumes them.
         privately_banked['score_tile'] *= 2*8

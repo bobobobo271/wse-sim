@@ -4,7 +4,7 @@ import math
 import unittest
 from unittest.mock import patch
 
-from .hbm_workload import BF16_HIDDEN_ROW, DirectHBMWorkload
+from .hbm_workload import BF16_HIDDEN_ROW, MXFP8_HIDDEN_ROW, DirectHBMWorkload
 from .mapping import GROUPS, MAIN
 from .peer_return import PeerReturnWorkload
 from .pipeline import return_fragment_key, route_ready_groups, stream_return_fragments
@@ -62,6 +62,17 @@ class PeerReturnTest(unittest.TestCase):
         keys={peer,relay,return_fragment_key(peer,0),return_fragment_key(relay,0)}
         self.assertEqual(len(keys),4)
         self.assertTrue(all(key[:3]==peer for key in keys))
+
+    def test_single_wave_packets_keep_producer_and_consumer_boundaries(self):
+        # Start two rows before the producer tile boundary. The first consumer
+        # crosses it, and the second consumer starts inside the next tile.
+        groups = bytes((0,0,0,1,1,2))
+        outputs = ('tile0','tile1')
+        self.assertEqual(stream_return_fragments(30,groups,outputs),[
+            (30,2,'tile0',0b001),(32,4,'tile1',0b111)])
+        self.assertEqual(stream_return_fragments(30,groups,outputs,single_wave=True),[
+            (30,2,'tile0',0b001),(32,1,'tile1',0b001),
+            (33,2,'tile1',0b010),(35,1,'tile1',0b100)])
 
     def test_return_focus_uses_wire_tail_to_choose_first_residual(self):
         for focus in (False,True):
@@ -288,6 +299,73 @@ class PeerReturnTest(unittest.TestCase):
         self.assertEqual(w.moe_peer_return_stats['source_staged_before_receiver'],1)
         self.assertEqual(w.moe_peer_return_stats['peer_payload_bytes'],2*BF16_HIDDEN_ROW)
         self.assertFalse(w.comm_release.pending)
+
+    def test_cross_server_mxfp8_uses_both_slot_ranges_then_commits_bf16(self):
+        h = dict(H,no_hbm=True,comm_slots=8,combine_tile_rows=32,unicast_flight_overlap=True,
+                 moe_return_burst_payload_bytes=32760,nohbm_return_mxfp8=True)
+        w = PeerReturnWorkload(h,M,512,True)
+        s = w.s
+        s.context = dict(iteration_id=1,layer_id=0)
+        producer = s.event('fixture.output','fixture/producer',ticks=500)
+        chunk = w.comm_release.stride//(BF16_HIDDEN_ROW+MXFP8_HIDDEN_ROW)
+        rows = chunk+1
+        done = w.moe_return(8,0,0,rows,[producer],output_row_offset=0)
+        events = lambda name: [e for e in s.events if e['op_name']==name]
+        pack = events('moe.return_mxfp8_pack.writeback')
+        wire = events('moe.peer_return_transfer.destination_sram_write')
+        unpack = events('moe.return_mxfp8_unpack.writeback')
+        self.assertEqual([e['bytes'] for e in wire],[chunk*MXFP8_HIDDEN_ROW,MXFP8_HIDDEN_ROW])
+        for n,p,b,u in zip((chunk,1),pack,wire,unpack,strict=True):
+            self.assertEqual(p['staging_output_offset_bytes'],n*BF16_HIDDEN_ROW)
+            self.assertEqual(p['bytes'],b['bytes'])
+            self.assertEqual(u['staging_input_offset_bytes'],p['staging_output_offset_bytes'])
+            self.assertEqual(u['bytes'],n*BF16_HIDDEN_ROW)
+            self.assertLessEqual(p['end_tick'],b['start_tick'])
+            self.assertLessEqual(b['end_tick'],u['start_tick'])
+        commit = events('moe.peer_return_commit.sram_write')
+        self.assertEqual(sum(e['bytes'] for e in commit),rows*BF16_HIDDEN_ROW)
+        for last, write in zip(unpack,commit,strict=True):
+            self.assertLessEqual(last['end_tick'],write['start_tick'])
+        self.assertEqual(done.end,max(e['end_tick'] for e in commit))
+        w.moe_return(1,0,0,1,[producer],output_row_offset=0)
+        self.assertEqual(events('moe.peer_return_transfer.destination_sram_write')[-1]['bytes'],BF16_HIDDEN_ROW)
+        self.assertEqual(w.moe_peer_return_stats['mxfp8_rows'],rows)
+        self.assertFalse(w.comm_release.pending)
+
+    def test_mxfp8_producers_pack_columns_instead_of_gathering_bf16(self):
+        for distributed in (False, True):
+            h = dict(H,no_hbm=True,comm_slots=8,combine_tile_rows=32,unicast_flight_overlap=True,
+                     attention_moe_overlap=True,expert_decoded_panels=True,moe_return_source_sram=True,
+                     nohbm_return_mxfp8=True,nohbm_return_mxfp8_shards=distributed)
+            w = PeerReturnWorkload(h,M,512,True)
+            s = w.s
+            s.context = dict(iteration_id=1,layer_id=0)
+            owner,expert,slot,rows = 0,8,1,2
+            w.return_sram_groups[expert,slot] = {}
+            produced = s.event('fixture.output','fixture/producer',ticks=500)
+            finished = w.moe_return(expert,slot,owner,rows,[produced],output_row_offset=7)
+            events = lambda name: [e for e in s.events if e['op_name']==name]
+            pack = events('moe.return_mxfp8_pack.writeback')
+            wire, = events('moe.peer_return_transfer.destination_sram_write')
+            unpack, = events('moe.return_mxfp8_unpack.writeback')
+            commit, = events('moe.peer_return_commit.sram_write')
+            self.assertEqual(len(pack),16 if distributed else 1)
+            self.assertEqual(sum(e['bytes'] for e in pack),wire['bytes'])
+            self.assertEqual(wire['bytes'],rows*MXFP8_HIDDEN_ROW)
+            self.assertEqual(unpack['bytes'],commit['bytes'])
+            self.assertEqual(commit['bytes'],rows*BF16_HIDDEN_ROW)
+            self.assertLessEqual(wire['end_tick'],unpack['start_tick'])
+            self.assertLessEqual(unpack['end_tick'],commit['start_tick'])
+            self.assertEqual(finished.end,commit['end_tick'])
+            self.assertFalse(w.comm_release.pending)
+            if distributed:
+                root, = [e for e in pack if e['staging_output_offset_bytes']]
+                gathered, = events('moe.return_mxfp8_shard_gather.writeback')
+                self.assertEqual(root['bytes']+gathered['bytes'],wire['bytes'])
+                self.assertEqual(gathered['bytes'],sum(n for _,n in gathered['return_packed_ranges']))
+                self.assertEqual(sum(e['bytes'] for e in events('moe.return_mxfp8_shard_read')),gathered['bytes'])
+                self.assertFalse(events('moe.peer_return_sram_shard_read'))
+                self.assertLessEqual(gathered['end_tick'],wire['start_tick'])
 
     def test_streamed_sram_shards_pack_disjoint_columns_before_slowest_read(self):
         cases = {}

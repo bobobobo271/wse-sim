@@ -1,11 +1,25 @@
-"""Two finite reductions for the direct-HBM attention dataflow."""
+"""Finite index and output-projection reductions for the attention dataflow."""
 
+from functools import lru_cache
 from comparison.topology import router
 from .mapping import GROUPS, MAIN, align, columns
 
 INDEX_TOP_K = 512
 INDEX_RECORD_BYTES = 8  # FP32 score and uint32 position
 OUTPUT_WIDTH = 5120
+
+
+def column_projection_layers(h):
+    return h.get('nohbm_wo_b_column_shards') or ()
+
+def die_projection_groups():
+    return tuple(GROUPS[g]+GROUPS[g+1] for g in range(0,len(GROUPS),2))
+
+
+def output_projection_column_workers():
+    # Each die owns 1280 output columns (20 N64 tiles). Spread the
+    # contributors across mesh rows while keeping each column on its die.
+    return tuple(core for lane,core in enumerate(MAIN) if lane%8 in (0,2,3,5,6))
 
 
 def index_merge_workspace(rows):
@@ -15,7 +29,8 @@ def index_merge_workspace(rows):
     return rows * OUTPUT_WIDTH * 8 + retained_lists * INDEX_TOP_K * INDEX_RECORD_BYTES
 
 
-def hierarchical_index_merge(w, card, rows, local, size, roots, *, implicit_positions=False):
+def hierarchical_index_merge(w, card, rows, local, size, roots, *, implicit_positions=False,
+                             score_spans=()):
     """Each Die reduces its exact local candidates before the final merge."""
     s = w.s
     die_lanes = len(MAIN) // 4
@@ -28,27 +43,102 @@ def hierarchical_index_merge(w, card, rows, local, size, roots, *, implicit_posi
     if index_merge_workspace(rows) > bank1 - bank0:
         raise ValueError('hierarchical merge exceeds the per-wave workspace')
     workers = tuple(MAIN[die * die_lanes + i] for die in range(4) for i in range(rows))
-    inputs = w.candidate_spool(card, size, [local], workers)
+    incremental = bool(score_spans and w.h.get('nohbm_index_incremental_topk'))
+    per_score_ops = 13 if implicit_positions else 12
+    die_topk = None
+    if w.h.get('nohbm_direct_attention_reductions') or w.h.get('nohbm_direct_index'):
+        # Score shards are already resident on the scanning die. Transpose
+        # [position shard, query] to [query, position shard] within that die.
+        bank = s.context['attention_buffer_bank']
+        if score_spans:
+            assert implicit_positions
+            (prefix_first,prefix_rows,_),(tail_first,tail_rows,_) = score_spans
+            assert prefix_first == 0 and tail_first == prefix_rows and tail_first+tail_rows == INDEX_TOP_K
+            score_base = bank*placement['bank_capacity']+placement['bank_fields']['scores']['offset']
+            candidate_base = placement['workspace_bank_offsets'][bank]+rows*OUTPUT_WIDTH*8
+        copies = []
+        prefix_topk = None
+        for first,count,ready in score_spans or ((0,INDEX_TOP_K,local),):
+            meta = dict(workspace_bank=bank)
+            if score_spans:
+                # Both writes target disjoint columns of the same reducer
+                # input, in original [scanning core, position] order.
+                meta.update(index_score_first=first, index_score_count=count,
+                            staging_source_offset_bytes=score_base+first*input_record_bytes,
+                            workspace_destination_offset_bytes=candidate_base+first*input_record_bytes,
+                            score_shard_stride_bytes=INDEX_TOP_K*input_record_bytes,
+                            destination_order='scanning_core_then_position')
+            span_copies = []
+            for die in range(4):
+                start = die*die_lanes
+                moves = [(source, reducer, count*input_record_bytes)
+                         for source in MAIN[start:start+die_lanes]
+                         for reducer in MAIN[start:start+rows]]
+                span_copies.append(w.direct_hbm.copy(
+                    card, moves, [ready], 'index.die_candidate_exchange', 'index_reduction',
+                    copy_local=True, die=die, **meta))
+            if not incremental:
+                copies.extend(span_copies)
+                continue
+            candidates = die_lanes*count
+            output_bytes = len(workers)*row_bytes
+            # Score slabs fill the original transposed input. Keep the
+            # selected prefix list and the updated list in separate regions.
+            state_offset = candidate_base+die_lanes*INDEX_TOP_K*input_record_bytes
+            final_offset = state_offset+row_bytes
+            assert final_offset+row_bytes <= placement['workspace_bank_offsets'][bank]+index_merge_workspace(rows)
+            if first == 0:
+                prefix_topk = w.stage(
+                    card,'index.die_merge_prefix_topk',span_copies,
+                    len(workers)*candidates*per_score_ops,len(workers)*candidates*input_record_bytes,
+                    cores=workers,output_bytes=output_bytes,
+                    staging_input_offset_bytes=candidate_base,staging_output_offset_bytes=state_offset,
+                    candidates_per_query=candidates,score_shard_first=first,score_shard_count=count,
+                    score_order='descending_score_ascending_position')
+            else:
+                assert prefix_topk is not None
+                # Every excluded prefix candidate ranks behind at least K
+                # retained ones. Consider those K plus every new score.
+                die_topk = w.stage(
+                    card,'index.die_merge_update_topk',[prefix_topk,*span_copies],
+                    len(workers)*(candidates+INDEX_TOP_K)*per_score_ops,
+                    len(workers)*(candidates*input_record_bytes+row_bytes),
+                    cores=workers,output_bytes=output_bytes,
+                    staging_input_offset_bytes=candidate_base+first*input_record_bytes,
+                    retained_candidates_offset_bytes=state_offset,staging_output_offset_bytes=final_offset,
+                    candidates_per_query=candidates+INDEX_TOP_K,score_shard_first=first,score_shard_count=count,
+                    score_order='descending_score_ascending_position')
+        if not incremental:
+            inputs = s.join('index.die_candidates_visible', copies)
+    else:
+        inputs = w.candidate_spool(card, size, [local], workers)
     # A complete 512-position shard retains every score. The Die receiver
     # reconstructs each ordinal from the shard number and in-shard offset.
-    per_score_ops = 13 if implicit_positions else 12
-    die_topk = w.stage(card, 'index.die_merge_topk', [inputs],
-                       rows * len(MAIN) * INDEX_TOP_K * per_score_ops, size, cores=workers,
-                       output_bytes=4*rows*row_bytes, candidate_scope='one_die_per_row',
-                       input_record_bytes=input_record_bytes,
-                       positions='shard_start_plus_offset' if implicit_positions else 'explicit_uint32')
+    if die_topk is None:
+        assert not incremental
+        die_topk = w.stage(card, 'index.die_merge_topk', [inputs],
+                           rows * len(MAIN) * INDEX_TOP_K * per_score_ops, size, cores=workers,
+                           output_bytes=4*rows*row_bytes, candidate_scope='one_die_per_row',
+                           input_record_bytes=input_record_bytes,
+                           positions='shard_start_plus_offset' if implicit_positions else 'explicit_uint32')
     peers = [(src, roots[i % rows]) for i, src in enumerate(workers) if src != roots[i % rows]]
     reads = [s.memory(card, row_bytes, [die_topk], 'index.die_topk_sram_read',
-                      hbm=False, core=src) for src, _ in peers]
+                      hbm=False, core=src, **({'staging_offset_bytes':final_offset} if incremental else {}))
+             for src, _ in peers]
     arrived = s.tree([(router(card, src), router(card, dst), row_bytes) for src, dst in peers],
                      reads, 'index.die_topk_gather', collective=True)
     writes = [s.memory(card, sum(dst == root for _, dst in peers)*row_bytes,
-                       [arrived], 'index.die_topk_sram_write', hbm=False, core=root)
+                       [arrived], 'index.die_topk_sram_write', hbm=False, core=root,
+                       **({'staging_offset_bytes':final_offset+row_bytes} if incremental else {}))
               for root in roots]
+    final_meta = dict(staging_input_offset_bytes=final_offset,
+                      staging_output_offset_bytes=final_offset+4*row_bytes) if incremental else {}
+    if incremental:
+        assert final_offset+5*row_bytes <= placement['workspace_bank_offsets'][bank]+index_merge_workspace(rows)
     return w.stage(card, 'index.final_merge_topk', [*writes, die_topk],
                    rows * 4 * INDEX_TOP_K * 12, rows*4*row_bytes, cores=roots,
                    output_bytes=rows*row_bytes, candidate_scope='four_dies_per_row',
-                   score_order='descending_score_ascending_position')
+                   score_order='descending_score_ascending_position',**final_meta)
 
 
 def wo_b_spool_layout():
@@ -58,12 +148,140 @@ def wo_b_spool_layout():
                 order='bank, group, query row, output column')
 
 
+@lru_cache(maxsize=32)
+def output_partial_routes(shards, rows, owner_width):
+    """Intersect the producer's N tiles with contiguous residual-owner ranges."""
+    moves = []
+    for source, spans in shards:
+        for first, valid, _ in spans:
+            end = first + valid
+            for owner in range(first//owner_width, (end-1)//owner_width+1):
+                overlap = min(end, (owner+1)*owner_width) - max(first, owner*owner_width)
+                moves.append((source, MAIN[owner], rows*overlap*4))
+    return tuple(moves)
+
+
+def die_output_reduce_layout():
+    partner = align(32 * max(sum(valid for _,valid,_ in tiles) for tiles in columns(OUTPUT_WIDTH)) * 4)
+    final = align(32 * (OUTPUT_WIDTH//len(MAIN)) * 4 * (len(GROUPS)//2))
+    reducers = {core for group in GROUPS[::2] for core in group}
+    strides = {core:final + 2*partner*(core in reducers) for core in MAIN}
+    return dict(partner_bytes=partner, exchange_bytes=final, stride_by_core=strides)
+
+
+def die_output_reduction(w, card, layer, rows, parts, owners, meta):
+    """Add paired K groups on each die before routing the four FP32 subtotals."""
+    layout = w.memory['die_output_reduce']
+    bank = w.s.context['attention_buffer_bank']
+    bases = {core: base + bank*layout['stride_by_core'][core]
+             for core,base in layout['base_by_core'].items()}
+    partner_bytes = layout['partner_bytes']
+    width = meta['owner_column_count']
+    subtotals, routes, sum_offsets = [], [], {}
+    for g in range(0,len(GROUPS),2):
+        left = w.weights[f'{layer}.wo_b.{g}']['shards']
+        right = w.weights[f'{layer}.wo_b.{g+1}']['shards']
+        cores = tuple(shard['core'] for shard in left)
+        assert cores == GROUPS[g] and tuple(shard['core'] for shard in right) == GROUPS[g+1]
+        moves, elements = [], []
+        for a,b in zip(left,right,strict=True):
+            assert a['columns'] == b['columns']
+            n = rows*sum(valid for _,valid,_ in a['columns'])
+            assert 4*n <= partner_bytes
+            elements.append(n)
+            if n:
+                moves.append((b['core'],a['core'],4*n))
+        offsets = {core:bases[core] for core in cores}
+        outputs = {core:offset+partner_bytes for core,offset in offsets.items()}
+        sum_offsets.update(outputs)
+        received = w.direct_hbm.copy(
+            card,moves,[parts[g+1]],'attention.wo_b_die_partner','output_die_partner',
+            die=g//2,destination_offsets=offsets,**meta)
+        subtotals.append(w.stage(
+            card,'attention.wo_b_die_sum',[parts[g],received],0,0,cores=cores,
+            per_core=[(n,8*n) for n in elements],outputs=[4*n for n in elements],dtype='fp32',
+            staging_input_offsets=offsets,staging_output_offsets=outputs,
+            die=g//2,**meta))
+        shards = tuple((a['core'],tuple(a['columns'])) for a in left)
+        routes.extend(output_partial_routes(shards,rows,width))
+    receivers = {core:bases[core]+layout['stride_by_core'][core]-layout['exchange_bytes']
+                 for core,_ in owners}
+    w.direct_hbm.stats['output_die_exchange_cross_die_payload_bytes'] += sum(
+        size for source,target,size in routes if source//34 != target//34)
+    available = w.direct_hbm.copy(
+        card,routes,subtotals,'attention.wo_b_die_exchange','output_die_exchange',copy_local=True,
+        source_offsets=sum_offsets,destination_offsets=receivers,**meta)
+    groups = len(subtotals)
+    assert rows*width*groups*4 <= layout['exchange_bytes']
+    return w.stage(card,'attention.wo_b_partial_reduce',[available],
+                   rows*OUTPUT_WIDTH*(groups-1),rows*OUTPUT_WIDTH*groups*4,
+                   cores=tuple(core for core,_ in owners),output_bytes=rows*OUTPUT_WIDTH*2,
+                   staging_input_offsets=receivers,dtype='fp32',**meta)
+
+
+def column_sharded_output_projection(w, card, layer, rows, group_outputs):
+    bank = w.s.context['attention_buffer_bank']
+    layout = w.attention_layout
+    base = bank*layout['bank_stride_bytes']
+    fields = layout['fields']
+    key = f'{layer}.wo_b'
+    shards = tuple((shard['core'],tuple(shard['columns'])) for shard in w.weights[key]['shards'])
+    workers = tuple(core for core,_ in shards)
+    moves = []
+    for g in range(len(GROUPS)):
+        for shard in w.weights[f'{layer}.wo_a.{g}']['shards']:
+            width = sum(valid for _,valid,_ in shard['columns'])
+            moves.extend((shard['core'],dest,rows*width*2) for dest in workers)
+    input_bytes = rows*8192*2
+    assert input_bytes <= fields['projection_input_bf16']['bytes']
+    assert sum(size for _,_,size in moves) == input_bytes*len(workers)
+    shared = w.direct_hbm.copy(
+        card,moves,group_outputs,'attention.wo_b_input_multicast','output_projection_input',
+        multicast=True,copy_local=True,
+        destination_offset_bytes=base+fields['projection_input_bf16']['offset'])
+    result = w.gemm(card,'attention.wo_b',key,rows,[shared],result_bytes=2)
+    routes = [(source,dest,size//2) for source,dest,size in
+              output_partial_routes(shards,rows,OUTPUT_WIDTH//len(MAIN))]
+    assert sum(size for _,_,size in routes) == rows*OUTPUT_WIDTH*2
+    assert all(source//34 == dest//34 for source,dest,_ in routes)
+    return w.direct_hbm.copy(
+        card,routes,[result],'attention.wo_b_output_to_owner','output_projection_output',
+        copy_local=True,destination_offset_bytes=base+fields['hidden_output_bf16']['offset'])
+
+
 def sharded_output_projection(w, card, layer, rows, group_outputs):
     """Project eight input groups locally, then reduce FP32 output columns."""
-    parts = [w.gemm(card, 'attention.wo_b', f'{layer}.wo_b.{g}', rows, [ready])
-             for g, ready in enumerate(group_outputs)]
+    if layer in column_projection_layers(w.h):
+        return column_sharded_output_projection(w,card,layer,rows,group_outputs)
+    grouped = layer==2 and w.h.get('nohbm_wo_b_l2_die_k')
+    if grouped:
+        parts = []
+        fields = w.attention_layout['fields']
+        field = fields['projection_input_bf16']
+        input_bytes = rows*2048*2
+        # The other group's Wo_a may still read the bottom of its buffer.
+        assert rows*4096*2+input_bytes <= field['bytes']
+        offset = (w.s.context['attention_buffer_bank']*w.attention_layout['bank_stride_bytes']
+                  +field['offset']+field['bytes']-input_bytes)
+        for die, workers in enumerate(die_projection_groups()):
+            inputs = group_outputs[2*die:2*die+2]
+            moves = []
+            for group in (2*die,2*die+1):
+                for shard in w.weights[f'{layer}.wo_a.{group}']['shards']:
+                    size = rows*2*sum(n for _,n,_ in shard['columns'])
+                    if size:
+                        moves.extend((shard['core'],core,size) for core in workers)
+            assert sum(n for _,_,n in moves)==len(workers)*input_bytes
+            staged = w.direct_hbm.copy(
+                card,moves,inputs,'attention.wo_b_die_k_input','output_die_k_input',
+                multicast=True,copy_local=True,destination_offset_bytes=offset,die=die)
+            parts.append(w.gemm(card,'attention.wo_b',f'{layer}.wo_b.{die}',rows,[staged],result_bytes=4))
+    else:
+        parts = [w.gemm(card, 'attention.wo_b', f'{layer}.wo_b.{g}', rows, [ready])
+                 for g, ready in enumerate(group_outputs)]
+    count = len(parts)
     sources = [(shard['core'], rows * sum(valid for _, valid, _ in shard['columns']) * 4)
-               for g in range(len(GROUPS)) for shard in w.weights[f'{layer}.wo_b.{g}']['shards']]
+               for g in range(count) for shard in w.weights[f'{layer}.wo_b.{g}']['shards']]
     owner_output = w.h.get('attention_owner_projection', False)
     if owner_output:
         # mHC post mixes the four residual streams at the same hidden column.
@@ -75,8 +293,8 @@ def sharded_output_projection(w, card, layer, rows, group_outputs):
     else:
         owners = [(core, sum(valid for _, valid, _ in spans)) for core, spans in
                   zip(MAIN, columns(OUTPUT_WIDTH, len(MAIN))) if spans]
-    payload = rows * OUTPUT_WIDTH * len(GROUPS) * 4
-    scratch = max(rows * width * (len(GROUPS)*4 + 2) for _, width in owners)
+    payload = rows * OUTPUT_WIDTH * count * 4
+    scratch = max(rows * width * (count*4 + 2) for _, width in owners)
     wave_bytes = w.wo_b_layout['bank_stride_bytes']
     if payload > wave_bytes or scratch > w.attention_layout['fields']['projection_input_bf16']['bytes']:
         raise ValueError('split-K output projection exceeds the reserved wave storage')
@@ -84,11 +302,34 @@ def sharded_output_projection(w, card, layer, rows, group_outputs):
                 buffer_offset_bytes=w.s.context['attention_buffer_bank'] * wave_bytes)
     if owner_output:
         meta.update(owner_column_count=width, owner_column_order='MAIN physical core order')
-    partial = w.hbm_store(card, payload, parts, 'attention.wo_b_partial_write', sources, **meta)
-    available = w.s.direct_read(card, [(core, rows*width*len(GROUPS)*4) for core, width in owners],
-                                [partial], 'attention.wo_b_partial_read', **meta)
+    if w.h.get('nohbm_die_output_reduce'):
+        assert owner_output
+        return die_output_reduction(w,card,layer,rows,parts,owners,meta)
+    coalesced = w.h.get('nohbm_coalesced_output')
+    if coalesced or w.h.get('nohbm_direct_attention_reductions'):
+        assert owner_output
+        routes = []
+        for g in range(count):
+            shards = tuple((shard['core'], tuple(shard['columns']))
+                           for shard in w.weights[f'{layer}.wo_b.{g}']['shards'])
+            routes.append(output_partial_routes(shards, rows, width))
+        if coalesced:
+            # Hold all eight independent FP32 partials in destination column
+            # order. Submit their disjoint packets as one routed exchange.
+            available = w.direct_hbm.copy(
+                card, [move for group in routes for move in group], parts,
+                'attention.wo_b_partial_exchange', 'output_reduction', copy_local=True, **meta)
+        else:
+            deliveries = [w.direct_hbm.copy(
+                card, group, [parts[g]], 'attention.wo_b_partial_exchange', 'output_reduction',
+                copy_local=True, k_group=g, **meta) for g, group in enumerate(routes)]
+            available = w.s.join('attention.wo_b_partials_visible', deliveries)
+    else:
+        partial = w.hbm_store(card, payload, parts, 'attention.wo_b_partial_write', sources, **meta)
+        available = w.s.direct_read(card, [(core, rows*width*count*4) for core, width in owners],
+                                    [partial], 'attention.wo_b_partial_read', **meta)
     reduced = w.stage(card, 'attention.wo_b_partial_reduce', [available],
-                      rows * OUTPUT_WIDTH * (len(GROUPS)-1), payload,
+                      rows * OUTPUT_WIDTH * (count-1), payload,
                       cores=tuple(core for core, _ in owners), output_bytes=rows*OUTPUT_WIDTH*2, **meta)
     if owner_output:
         return reduced

@@ -8,7 +8,7 @@ from math import ceil
 from comparison.scheduler import Done
 from comparison.topology import router
 from .attention_dataflow import full_scan_index_layout
-from .hbm_workload import BF16_HIDDEN_ROW, DirectHBMWorkload
+from .hbm_workload import BF16_HIDDEN_ROW, MXFP8_HIDDEN_ROW, DirectHBMWorkload
 from .mapping import AUX, GROUPS, MAIN, align, columns
 from .network import CARDS_PER_SERVER
 
@@ -49,6 +49,8 @@ class PeerReturnWorkload(DirectHBMWorkload):
             raise ValueError('two SRAM senders require the server mesh, retained SRAM output and unpaired returns')
         self.return_burst_payload = h.get('moe_return_burst_payload_bytes',0)
         self.return_head_gate = bool(h.get('moe_return_head_gate'))
+        self.return_mxfp8 = bool(h.get('nohbm_return_mxfp8'))
+        self.return_mxfp8_shards = bool(h.get('nohbm_return_mxfp8_shards'))
         self.return_route_flights = {} if self.return_head_gate else None
         if self.return_burst_payload < 0 or self.return_burst_payload % h['payload_flit_bytes']:
             raise ValueError('MoE return bursts must use whole payload flits')
@@ -78,12 +80,16 @@ class PeerReturnWorkload(DirectHBMWorkload):
         self.memory['hb_workspace_spool'] += size
         self.memory['per_card_hbm_bytes'] += size
         per_core = align(rows_max * (routed_top + 1) * BF16_HIDDEN_ROW // len(MAIN))
-        if self.memory['per_card_hbm_bytes'] > h['hbm_bytes_per_card']:
+        if not h.get('no_hbm') and self.memory['per_card_hbm_bytes'] > h['hbm_bytes_per_card']:
             raise ValueError('MoE peer-return spool exceeds card HBM capacity')
         if per_core > h['core_workspace_bytes']:
             raise ValueError('MoE combine inputs exceed reserved core workspace')
         self.moe_peer_return_stats = dict(peer_rows=0, local_rows=0, peer_chunks=0,
                                          peer_payload_bytes=0, gather_bytes=0, credit_requeues=0)
+        if self.return_mxfp8:
+            self.moe_peer_return_stats.update(mxfp8_rows=0, mxfp8_payload_bytes=0)
+        if self.return_mxfp8_shards:
+            self.moe_peer_return_stats.update(mxfp8_shard_rows=0, mxfp8_shard_gather_bytes=0)
         if self.return_dual_aux:
             self.moe_peer_return_stats.update(alternate_receiver_chunks=0, alternate_receiver_rows=0)
         if h.get('moe_coalesce_ready_returns'):
@@ -123,6 +129,14 @@ class PeerReturnWorkload(DirectHBMWorkload):
             if h.get('index_full_scan_two_banks'):
                 index = full_scan_index_layout(attention, h['core_workspace_bytes'], 65536, 63488)
                 bank_end = max(bank_end, index['bank_need'])
+            index_layouts = ({layer: self.index_source_layout(layer) for layer in (2,8,14,20)}
+                             if h.get('index_full_scan_two_banks') else {})
+            if h.get('nohbm_index_return_disjoint') or h.get('nohbm_index_mx_tail'):
+                # The legacy sizing probe does not include the actual MX query
+                # storage. Separate the return tail from the active 2:1 scans.
+                for layer, layout in index_layouts.items():
+                    if m['compress_ratios'][layer] == 2:
+                        bank_end = max(bank_end, layout['bank_need'])
             base = align(max(self.panel_cache_layout['peak_bytes'],
                              self.pipeline_layout['bank_stride_bytes'] + self.pipeline_layout['bank_required_bytes'],
                              attention['bank_stride_bytes'] + bank_end))
@@ -132,11 +146,9 @@ class PeerReturnWorkload(DirectHBMWorkload):
             self.return_sram_layout = dict(base=base, rows=rows, row_bytes=row_bytes,
                                            end=base+rows*max(row_bytes))
             self.memory['moe_return_source_sram'] = dict(self.return_sram_layout)
-            if h.get('index_full_scan_two_banks'):
-                for layer in (2,8,14,20):
-                    index = self.index_source_layout(layer)
-                    if attention['bank_stride_bytes'] + index['bank_need'] > base:
-                        self.return_sram_index_aliases.add(layer)
+            for layer, index in index_layouts.items():
+                if attention['bank_stride_bytes'] + index['bank_need'] > base:
+                    self.return_sram_index_aliases.add(layer)
             self.moe_peer_return_stats.update(sram_output_rows=0, sram_peer_rows=0,
                                               sram_gather_local_bytes=0, sram_gather_noc_bytes=0)
         if self.return_two_sram_senders:
@@ -303,6 +315,58 @@ class PeerReturnWorkload(DirectHBMWorkload):
         if self.return_sender_alternates is not None and (owner+slot)%2:
             return self.return_sender_alternates[slot]
         return self.return_sender_cores[slot]
+
+    def gather_mxfp8_return(self, card, slot, root, rows, deps, info):
+        """Convert complete MX blocks where the authoritative BF16 columns live."""
+        s = self.s
+        layout = self.return_sram_layout
+        packed_offset = rows*BF16_HIDDEN_ROW
+        messages, reads = [], []
+        remote_ranges = []
+        root_ready = None
+        assert root in GROUPS[slot]
+        for lane,(core,width) in enumerate(zip(GROUPS[slot],layout['row_bytes'],strict=True)):
+            elements = width//2
+            assert elements%32==0
+            packed = rows*(elements+elements//32)
+            key = card,core
+            wait = deps if core==root else self._acquire(card,core,deps,packed)
+            part = dict(info,return_source_slot=self.comm_release.selected[key],
+                        return_core_columns=RETURN_COLUMN_RUNS[lane],
+                        return_packed_offset_bytes=packed_offset)
+            base = self._return_sram_base(core)
+            source = base+info['output_row_offset']*width
+            assert source+rows*width<=base+layout['rows']*width
+            converted = self.stage(card,'moe.return_mxfp8_pack',wait,rows*elements*6,rows*width,
+                                 cores=(core,),output_bytes=packed,staging_input_offset_bytes=source,
+                                 staging_output_offset_bytes=packed_offset if core==root else 0,
+                                 scale_block_elements=32,**part)
+            if core==root:
+                root_ready = converted
+            else:
+                read = s.memory(card,packed,[converted],'moe.return_mxfp8_shard_read',
+                                hbm=False,core=core,staging_offset_bytes=0,**part)
+                reads.append((key,read))
+                messages.append((router(card,core),router(card,root),packed))
+                remote_ranges.append((packed_offset,packed))
+            packed_offset += packed
+        assert packed_offset==rows*(BF16_HIDDEN_ROW+MXFP8_HIDDEN_ROW)
+        fn = 'moe.return_mxfp8_shard_gather'
+        gathered = s.tree(messages,[read for _,read in reads],fn)
+        for key,_ in reads:
+            self.comm_release[key] = gathered
+        nbytes = sum(size for _,_,size in messages)
+        staged = s.memory(card,nbytes,[gathered,root_ready],fn+'.writeback',hbm=False,core=root,
+                          return_slot=self.comm_release.selected[card,root],
+                          return_packed_ranges=remote_ranges,**info)
+        previous = self.return_sram_read_release.get((card,slot))
+        if previous is None or staged.end>previous.end:
+            self.return_sram_read_release[card,slot] = staged
+        stats = self.moe_peer_return_stats
+        stats['sram_peer_rows'] += rows
+        stats['mxfp8_shard_rows'] += rows
+        stats['mxfp8_shard_gather_bytes'] += nbytes
+        return staged
 
     def return_stripe_receivers(self, dest, slot):
         first = self._moe_aux_endpoint(dest,slot)
@@ -619,7 +683,10 @@ class PeerReturnWorkload(DirectHBMWorkload):
             return s.join('moe.local_expert_hbm_visible', deps)
 
         send_core = self.return_sender_core(owner,slot)
-        rows_per_chunk = self.comm_release.stride // BF16_HIDDEN_ROW
+        compressed = self.return_mxfp8 and dest//CARDS_PER_SERVER != owner//CARDS_PER_SERVER
+        # A leased slot holds disjoint BF16 and packed ranges on each end.
+        row_bytes = BF16_HIDDEN_ROW + (MXFP8_HIDDEN_ROW if compressed else 0)
+        rows_per_chunk = self.comm_release.stride // row_bytes
         if not rows_per_chunk:
             raise ValueError('MoE return buffer does not fit one BF16 hidden row')
         if defer_commit:
@@ -633,44 +700,61 @@ class PeerReturnWorkload(DirectHBMWorkload):
                         owner_card=owner, source_card=dest, source_tensor='expert_output_spool',
                         destination_tensor='moe_peer_return_spool',
                         destination_offset_bytes=bucket_offset + first * BF16_HIDDEN_ROW)
+            if 'return_row_ids' in meta:
+                info['return_row_ids'] = meta['return_row_ids'][first:first+rows]
+                info['return_map_first'] = meta['return_map_first']+first
             if ('source_row_ranges' not in info and not defer_commit
                     and self.returns_fit_sram(dest,slot,info['output_row_offset']+rows)):
                 arrivals.append(self.commit_striped_return(dest,slot,owner,rows,deps,info))
                 continue
-            receive_core = self._moe_aux_endpoint(dest,slot)
+            receive_core = self.return_receiver_core(owner,dest,slot,0)
             if self.return_dual_aux:
                 available = max(self.comm_release.next_release_tick((dest,send_core)),
                                 max((d.end for d in deps),default=0))
                 selected = self.return_receiver_core(owner,dest,slot,available)
-                if selected != receive_core:
+                if selected != self._moe_aux_endpoint(dest,slot):
                     self.moe_peer_return_stats['alternate_receiver_chunks'] += 1
                     self.moe_peer_return_stats['alternate_receiver_rows'] += rows
                 receive_core = selected
-            source_wait = self._acquire(dest,send_core,deps,chunk_bytes)
-            receiver_wait = self._acquire(owner,receive_core,[],chunk_bytes)
+            source_wait = self._acquire(dest,send_core,deps,rows*row_bytes)
+            receiver_wait = self._acquire(owner,receive_core,[],rows*row_bytes)
             prefetch = (self.h.get('moe_return_prefetch_before_rx')
                         or (self.h.get('moe_buffered_return_switch') or self.return_head_gate) and
                         dest//CARDS_PER_SERVER!=owner//CARDS_PER_SERVER)
             wait = source_wait if prefetch else [*source_wait,*receiver_wait]
-            if 'source_row_ranges' in info:
+            shard_pack = (compressed and self.return_mxfp8_shards
+                          and (dest,slot) in self.return_sram_groups
+                          and info['output_row_offset']+rows <= self.return_sram_layout['rows'])
+            if shard_pack:
+                staged = self.gather_mxfp8_return(dest,slot,send_core,rows,wait,info)
+                info['return_wire_layout'] = 'expert-column-shard-major'
+                info['return_column_runs_by_shard'] = RETURN_COLUMN_RUNS
+            elif 'source_row_ranges' in info:
                 assert not first and rows == count
                 staged = self.gather_coalesced_return(dest,slot,send_core,wait,info)
                 info['source_tensor'] = 'expert_output_segmented'
             else:
                 staged = self.gather_contiguous_return(dest,slot,send_core,rows,wait,info)
-            received = self._network(dest, send_core, owner, receive_core, chunk_bytes, [staged],
+            payload = chunk_bytes
+            if compressed:
+                payload = rows*MXFP8_HIDDEN_ROW
+                if not shard_pack:
+                    staged = self.return_cast(dest,send_core,rows,staged,True,info)
+                info.update(return_wire_dtype='mxfp8', return_packed_offset_bytes=chunk_bytes)
+                self.moe_peer_return_stats['mxfp8_rows'] += rows
+                self.moe_peer_return_stats['mxfp8_payload_bytes'] += payload
+            received = self._network(dest, send_core, owner, receive_core, payload, [staged],
                                      'moe.peer_return_transfer', burst_payload_bytes=self.return_burst_payload,
                                      launch_deps=receiver_wait if prefetch else (),**info)
             if prefetch and receiver_wait and staged.end < receiver_wait[0].end:
                 self.moe_peer_return_stats['source_staged_before_receiver'] += 1
                 self.moe_peer_return_stats['prefetch_lead_ticks'] += receiver_wait[0].end-staged.end
             if defer_commit:
+                if compressed:
+                    received = self.return_cast(owner,receive_core,rows,received,False,info)
                 arrivals.append(ReturnWrite(receive_core,chunk_bytes,received,info))
             else:
-                committed = s.direct_write(owner, [(receive_core, chunk_bytes)], [received],
-                                           'moe.peer_return_commit', **info)
-                self.comm_release[owner, receive_core] = committed
-                arrivals.append(committed)
+                arrivals.append(self.commit_received_return(owner,receive_core,rows,received,info))
         stats = self.moe_peer_return_stats
         stats['peer_rows'] += count
         stats['peer_chunks'] += len(arrivals)
@@ -680,6 +764,28 @@ class PeerReturnWorkload(DirectHBMWorkload):
         if defer_commit:
             return arrivals[0]
         return s.join('moe.peer_return_visible', arrivals)
+
+    def commit_received_return(self, owner, core, rows, received, info):
+        if info.get('return_wire_dtype')=='mxfp8':
+            received = self.return_cast(owner,core,rows,received,False,info)
+        committed = self.s.direct_write(owner,[(core,rows*BF16_HIDDEN_ROW)],[received],
+                                        'moe.peer_return_commit',**info)
+        self.comm_release[owner,core] = committed
+        return committed
+
+    def return_cast(self, card, core, rows, ready, packing, meta, *, input_offset=None, output_spans=None):
+        elements = rows*5120
+        raw, packed = rows*BF16_HIDDEN_ROW, rows*MXFP8_HIDDEN_ROW
+        if packing:
+            # Share the dispatch cast cost estimate and its E4M3/E8M0 format.
+            return self.stage(card,'moe.return_mxfp8_pack',[ready],elements*6,raw,
+                              cores=(core,),output_bytes=packed,staging_input_offset_bytes=0,
+                              staging_output_offset_bytes=raw,scale_block_elements=32,**meta)
+        target = (dict(staging_output_spans=output_spans) if output_spans else dict(staging_output_offset_bytes=0))
+        return self.stage(card,'moe.return_mxfp8_unpack',[ready],3*elements,packed,
+                          cores=(core,),output_bytes=raw,kv_formats=[(0,elements)],
+                          staging_input_offset_bytes=raw if input_offset is None else input_offset,
+                          **target,**meta)
 
     def gather_contiguous_return(self, dest, slot, send_core, rows, wait, info):
         s = self.s

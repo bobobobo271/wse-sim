@@ -69,13 +69,18 @@ def pack_arrivals(buckets, tile_rows=32, *, physical_offsets=None, append_claims
 
 
 
-def stream_return_fragments(row_offset, row_groups, tile_outputs, tile_rows=32):
+def stream_return_fragments(row_offset, row_groups, tile_outputs, tile_rows=32, *, single_wave=False):
     """Produce each contiguous row range with its actual producer and readers."""
     fragments = []
     first = 0
     while first < len(row_groups):
         offset = row_offset+first
         count = min(tile_rows-offset%tile_rows,len(row_groups)-first)
+        if single_wave:
+            # Route rows are in request order. Keep consecutive rows of the
+            # same consumer together without changing the expert output layout.
+            group = row_groups[first]
+            count = next((n for n in range(1,count) if row_groups[first+n] != group),count)
         mask = 0
         for group in row_groups[first:first+count]:
             mask |= 1 << group

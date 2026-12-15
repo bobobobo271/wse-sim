@@ -59,6 +59,8 @@ class Scheduler:
 
     def allocate(self, resource, ready, duration):
         """Reserve a constant-duration service; also used by the no-trace path."""
+        if self.hw.get('no_hbm') and resource.endswith('/MEM'):
+            resource = resource[:-3] + 'SRAM'
         if self.reservations is None:
             start = max(ready, self.free[resource])
             self.free[resource] = start + duration
@@ -101,6 +103,11 @@ class Scheduler:
         return key
 
     def event(self, name, resource, dependencies=(), *, ticks=0, nbytes=0, flops=0, calendar=None, not_before=0, **meta):
+        if self.hw.get('no_hbm') and resource:
+            if '/HBM/' in resource:
+                raise ValueError(f'HBM access in no-HBM mode: {name}')
+            if resource.endswith('/MEM'):
+                resource = resource[:-3] + 'SRAM'
         dependencies = tuple(d for d in dependencies if d is not None)
         ready = max((d.end for d in dependencies), default=0)
         duration = max(1, math.ceil(ticks)) if resource else 0
@@ -154,6 +161,8 @@ class Scheduler:
             return self.join(name, deps)
         base = f'System/Cards/Card {card}'
         if hbm:
+            if self.hw.get('no_hbm'):
+                raise ValueError(f'HBM access in no-HBM mode: {name}')
             if self.hw.get('hbm_concurrent_shares'):
                 raise ValueError('shared HBM service requires explicit destination or source SRAM endpoints')
             key = base + '/HBM/Aggregate port'
@@ -199,21 +208,32 @@ class Scheduler:
         return plan
 
     def transfer_window(self, links, ready, active, calendar, flight_overlap):
-        launch=max(ready,max(self.free[r]-o for r,_,_,o,_ in links))
         # A circuit holds every directed link for the stream, paced by the
         # slowest credit window. Intermediate routers need no whole-message
         # store. Queue remains at source; arbitration is submission-order FIFO.
         # A common worst Calendar window bounds all shifted hop windows.
-        span=active
         if calendar:
-            span=max(at_clock(service_clock(launch+o,calendar)+active,calendar)-(launch+o)
-                     for _,_,_,o,_ in links)
-        if self.reservations:
+            period = calendar[0]
+            offsets = {offset % period for _,_,_,offset,_ in links}
+            spans = {}
+
             def span_at(t):
-                return max(at_clock(service_clock(t+o,calendar)+active,calendar)-(t+o)
-                           for _,_,_,o,_ in links) if calendar else active
-            launch,span=self.common_window(ready,[(r,o,0 if flight_overlap else f) for r,_,_,o,f in links],span_at)
-        return launch,span
+                # Shifting launch by one period shifts every tail by one period.
+                # Reuse the envelope across edges and candidate gaps with that phase.
+                phase = t % period
+                span = spans.get(phase)
+                if span is None:
+                    span = max(at_clock(service_clock(phase+offset,calendar)+active,calendar)
+                               - (phase+offset) for offset in offsets)
+                    spans[phase] = span
+                return span
+        else:
+            def span_at(_):
+                return active
+        if self.reservations:
+            return self.common_window(ready,[(r,o,0 if flight_overlap else f) for r,_,_,o,f in links],span_at)
+        launch = max(ready,max(self.free[r]-o for r,_,_,o,_ in links))
+        return launch,span_at(launch)
 
     def server_port_pair(self, source, target, ready, active, latest, rate, flight_overlap):
         """Find the earliest fixed-duration circuit using independent TX and RX indices."""
@@ -232,21 +252,33 @@ class Scheduler:
                 sending.append((port,links[:split]))
                 receiving.append((port,links[split:]))
             self.server_port_legs[key] = groups
+        balance = self.hw.get('moe_balance_server_ports', False)
+
+        def earliest(legs, when, outgoing):
+            candidates = []
+            for port, leg in legs:
+                start, _ = self.transfer_window(leg, when, active, None, flight_overlap)
+                shared = leg[-1 if outgoing else 0][0]
+                stats = self.stats.get(shared) if balance else None
+                candidates.append((start, stats['bytes'] if stats else 0, port))
+            return min(candidates)
+
         pair = None
+        best_load = None
         for sending,receiving in groups.values():
             when = ready
-            while when < latest:
-                tx, tx_port = min((self.transfer_window(leg,when,active,None,flight_overlap)[0],port)
-                                  for port,leg in sending)
-                rx, rx_port = min((self.transfer_window(leg,when,active,None,flight_overlap)[0],port)
-                                  for port,leg in receiving)
+            while when < latest or balance and when == latest:
+                tx, tx_load, tx_port = earliest(sending, when, True)
+                rx, rx_load, rx_port = earliest(receiving, when, False)
                 if tx==rx==when:
-                    latest, pair = when, (tx_port,rx_port)
+                    load = (max(tx_load, rx_load), tx_load + rx_load, tx_port, rx_port)
+                    if when < latest or best_load is None or load < best_load:
+                        latest, pair, best_load = when, (tx_port,rx_port), load
                     break
                 # No pair on this fabric router can launch before both
                 # sides independently have at least one usable interval.
                 when = max(tx,rx)
-            if latest==ready:
+            if latest==ready and not balance:
                 break
         return latest,pair
 
@@ -375,9 +407,10 @@ class Scheduler:
             counters = self.adaptive_dispatch_paths if adaptive_dispatch else self.adaptive_return_paths
             counters['cross_server_transfers'] += 1
             # All eight ports have the same route length and link rates.
-            # Ties retain the original path, then use increasing port order.
+            # The default keeps the original port when tied. The balancing
+            # policy compares traffic already assigned to equally early ports.
             if self.hw.get('moe_independent_server_ports'):
-                if launch>ready:
+                if launch>ready or self.hw.get('moe_balance_server_ports'):
                     start,pair = self.server_port_pair(source,target,ready,active,launch,bottleneck,flight_overlap)
                     if pair is not None:
                         selected = pair if pair[0]!=pair[1] else pair[0]
@@ -559,7 +592,7 @@ class Scheduler:
             links.append((key,a,b,n,wire,service))
         return tuple(links),active+flight_max,payload,min(source_nodes),max(target_nodes)
 
-    def shifted_collective_broadcast(self, source, targets, nbytes, deps, name):
+    def shifted_collective_broadcast(self, source, targets, nbytes, deps, name, **meta):
         """Reserve one source block over a directed tree of shifted hop windows."""
         deps = tuple(deps)
         targets = tuple(sorted(set(targets)-{source}))
@@ -592,7 +625,7 @@ class Scheduler:
                            stream_launch_tick=launch,head_arrival_tick=launch+offset,
                            tail_arrival_tick=launch+offset+span+flight,calendar_window=calendar,
                            transfer_group='source-shifted collective broadcast',
-                           estimate_source='credit-limited source stream with shifted per-hop guard')
+                           estimate_source='credit-limited source stream with shifted per-hop guard',**meta)
                 for resource,a,b,offset,flight in links]
         return self.join(name+'.source_visible',ends)
 

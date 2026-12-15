@@ -1,0 +1,615 @@
+{
+  "summary_sha256": "1a5187a0e20fa5b012171ff034e9f3404ae32b7bcd1e03195bd9769125592474",
+  "scope": "cold target layers 0\u20134, Card 0 and associated external links",
+  "layers": [
+    {
+      "layer": 0,
+      "card": 0,
+      "residual_writes": 1024,
+      "latest_write_ties": 128,
+      "local_end_tick": 38358028,
+      "traced_service_us": 8.012151515151515,
+      "edges": {
+        "explicit_dependency_at_ready": 4,
+        "combine_all_shards_at_ready": 1,
+        "adjacent_resource_occupancy": 2
+      },
+      "termination": {
+        "ready_producer_outside_timed_capture": 1
+      },
+      "return_gather": null,
+      "service_us_by_op": {
+        "engram.key_value.k_reduce": 6.081621212121212,
+        "mHC.ffn_post": 1.625878787878788,
+        "moe.weighted_combine": 0.24727272727272728,
+        "engram.key_value.k_reduce.read": 0.04051515151515152,
+        "mHC.ffn_post.read": 0.007924242424242424,
+        "mHC.ffn_post.writeback": 0.00693939393939394,
+        "moe.weighted_combine.writeback": 0.002
+      },
+      "chain": [
+        {
+          "event": 38958700,
+          "op": "mHC.ffn_post.writeback",
+          "path": "System/Cards/Card 0/Die 0/Core 0/SRAM",
+          "start_tick": 38357570,
+          "end_tick": 38358028,
+          "ready_tick": 38357570,
+          "dependency_ids": [
+            38958699
+          ],
+          "edge": "explicit_dependency_at_ready",
+          "captured_ready_ties": 1
+        },
+        {
+          "event": 38958699,
+          "op": "mHC.ffn_post",
+          "path": "System/Cards/Card 0/Die 0/Core 0/Vec",
+          "start_tick": 38303916,
+          "end_tick": 38357570,
+          "ready_tick": 38303916,
+          "dependency_ids": [
+            38958698
+          ],
+          "edge": "explicit_dependency_at_ready",
+          "captured_ready_ties": 1
+        },
+        {
+          "event": 38958698,
+          "op": "mHC.ffn_post.read",
+          "path": "System/Cards/Card 0/Die 0/Core 0/SRAM",
+          "start_tick": 38303393,
+          "end_tick": 38303916,
+          "ready_tick": 38303393,
+          "dependency_ids": [
+            38958697,
+            193578
+          ],
+          "edge": "combine_all_shards_at_ready",
+          "captured_ready_ties": 16
+        },
+        {
+          "event": 38958315,
+          "op": "moe.weighted_combine.writeback",
+          "path": "System/Cards/Card 0/Die 0/Core 0/SRAM",
+          "start_tick": 38303261,
+          "end_tick": 38303393,
+          "ready_tick": 38303261,
+          "dependency_ids": [
+            38958314
+          ],
+          "edge": "explicit_dependency_at_ready",
+          "captured_ready_ties": 1
+        },
+        {
+          "event": 38958314,
+          "op": "moe.weighted_combine",
+          "path": "System/Cards/Card 0/Die 0/Core 0/Vec",
+          "start_tick": 38286941,
+          "end_tick": 38303261,
+          "ready_tick": 37862581,
+          "dependency_ids": [
+            38958313
+          ],
+          "edge": "adjacent_resource_occupancy"
+        },
+        {
+          "event": 38957556,
+          "op": "mHC.ffn_post",
+          "path": "System/Cards/Card 0/Die 0/Core 0/Vec",
+          "start_tick": 38233287,
+          "end_tick": 38286941,
+          "ready_tick": 37990348,
+          "dependency_ids": [
+            38957555
+          ],
+          "edge": "adjacent_resource_occupancy"
+        },
+        {
+          "event": 30641319,
+          "op": "engram.key_value.k_reduce",
+          "path": "System/Cards/Card 0/Die 0/Core 0/Vec",
+          "start_tick": 37831900,
+          "end_tick": 38233287,
+          "ready_tick": 37831900,
+          "dependency_ids": [
+            30641318
+          ],
+          "edge": "explicit_dependency_at_ready",
+          "captured_ready_ties": 1
+        },
+        {
+          "event": 30641318,
+          "op": "engram.key_value.k_reduce.read",
+          "path": "System/Cards/Card 0/Die 0/Core 0/SRAM",
+          "start_tick": 37829226,
+          "end_tick": 37831900,
+          "ready_tick": 37829226,
+          "dependency_ids": [
+            30641317
+          ]
+        }
+      ],
+      "global_end_tick": 38510997,
+      "closing_cards": [
+        10
+      ]
+    },
+    {
+      "layer": 1,
+      "card": 0,
+      "residual_writes": 1024,
+      "latest_write_ties": 128,
+      "local_end_tick": 73653182,
+      "traced_service_us": 1.0881666666666667,
+      "edges": {
+        "explicit_dependency_at_ready": 4,
+        "combine_all_shards_at_ready": 1
+      },
+      "termination": {
+        "ready_producer_outside_timed_capture": 1
+      },
+      "return_gather": {
+        "source_dependencies": 166,
+        "first_input_ready_tick": 72171240,
+        "last_input_ready_tick": 72171240,
+        "source_read_complete_tick": 72186282,
+        "noc_start_tick": 73345611,
+        "noc_end_tick": 73580736,
+        "stores_ready_tick": 73581363,
+        "capture_links": 229,
+        "capture_stores": 126,
+        "link_queue_us": 17.565590909090908,
+        "link_service_us": 3.5625
+      },
+      "service_us_by_op": {
+        "mHC.ffn_post": 0.812939393939394,
+        "moe.weighted_combine": 0.24727272727272728,
+        "moe.weighted_combine.read": 0.01109090909090909,
+        "mHC.ffn_post.read": 0.007924242424242424,
+        "mHC.ffn_post.writeback": 0.00693939393939394,
+        "moe.weighted_combine.writeback": 0.002
+      },
+      "chain": [
+        {
+          "event": 77454131,
+          "op": "mHC.ffn_post.writeback",
+          "path": "System/Cards/Card 0/Die 0/Core 0/SRAM",
+          "start_tick": 73652724,
+          "end_tick": 73653182,
+          "ready_tick": 73652724,
+          "dependency_ids": [
+            77454130
+          ],
+          "edge": "explicit_dependency_at_ready",
+          "captured_ready_ties": 1
+        },
+        {
+          "event": 77454130,
+          "op": "mHC.ffn_post",
+          "path": "System/Cards/Card 0/Die 0/Core 0/Vec",
+          "start_tick": 73599070,
+          "end_tick": 73652724,
+          "ready_tick": 73599070,
+          "dependency_ids": [
+            77454129
+          ],
+          "edge": "explicit_dependency_at_ready",
+          "captured_ready_ties": 1
+        },
+        {
+          "event": 77454129,
+          "op": "mHC.ffn_post.read",
+          "path": "System/Cards/Card 0/Die 0/Core 0/SRAM",
+          "start_tick": 73598547,
+          "end_tick": 73599070,
+          "ready_tick": 73598547,
+          "dependency_ids": [
+            77454128,
+            39853093
+          ],
+          "edge": "combine_all_shards_at_ready",
+          "captured_ready_ties": 128
+        },
+        {
+          "event": 77453746,
+          "op": "moe.weighted_combine.writeback",
+          "path": "System/Cards/Card 0/Die 0/Core 0/SRAM",
+          "start_tick": 73598415,
+          "end_tick": 73598547,
+          "ready_tick": 73598415,
+          "dependency_ids": [
+            77453745
+          ],
+          "edge": "explicit_dependency_at_ready",
+          "captured_ready_ties": 1
+        },
+        {
+          "event": 77453745,
+          "op": "moe.weighted_combine",
+          "path": "System/Cards/Card 0/Die 0/Core 0/Vec",
+          "start_tick": 73582095,
+          "end_tick": 73598415,
+          "ready_tick": 73582095,
+          "dependency_ids": [
+            77453744
+          ],
+          "edge": "explicit_dependency_at_ready",
+          "captured_ready_ties": 1
+        },
+        {
+          "event": 77453744,
+          "op": "moe.weighted_combine.read",
+          "path": "System/Cards/Card 0/Die 0/Core 0/SRAM",
+          "start_tick": 73581363,
+          "end_tick": 73582095,
+          "ready_tick": 73581363,
+          "dependency_ids": [
+            77453743
+          ]
+        }
+      ],
+      "global_end_tick": 73891351,
+      "closing_cards": [
+        42
+      ]
+    },
+    {
+      "layer": 2,
+      "card": 0,
+      "residual_writes": 1024,
+      "latest_write_ties": 128,
+      "local_end_tick": 126270016,
+      "traced_service_us": 1.0881666666666667,
+      "edges": {
+        "explicit_dependency_at_ready": 4,
+        "combine_all_shards_at_ready": 1
+      },
+      "termination": {
+        "ready_producer_outside_timed_capture": 1
+      },
+      "return_gather": {
+        "source_dependencies": 170,
+        "first_input_ready_tick": 124787238,
+        "last_input_ready_tick": 124787238,
+        "source_read_complete_tick": 124792252,
+        "noc_start_tick": 125962445,
+        "noc_end_tick": 126197570,
+        "stores_ready_tick": 126198197,
+        "capture_links": 229,
+        "capture_stores": 126,
+        "link_queue_us": 17.73019696969697,
+        "link_service_us": 3.5625
+      },
+      "service_us_by_op": {
+        "mHC.ffn_post": 0.812939393939394,
+        "moe.weighted_combine": 0.24727272727272728,
+        "moe.weighted_combine.read": 0.01109090909090909,
+        "mHC.ffn_post.read": 0.007924242424242424,
+        "mHC.ffn_post.writeback": 0.00693939393939394,
+        "moe.weighted_combine.writeback": 0.002
+      },
+      "chain": [
+        {
+          "event": 127128998,
+          "op": "mHC.ffn_post.writeback",
+          "path": "System/Cards/Card 0/Die 0/Core 0/SRAM",
+          "start_tick": 126269558,
+          "end_tick": 126270016,
+          "ready_tick": 126269558,
+          "dependency_ids": [
+            127128997
+          ],
+          "edge": "explicit_dependency_at_ready",
+          "captured_ready_ties": 1
+        },
+        {
+          "event": 127128997,
+          "op": "mHC.ffn_post",
+          "path": "System/Cards/Card 0/Die 0/Core 0/Vec",
+          "start_tick": 126215904,
+          "end_tick": 126269558,
+          "ready_tick": 126215904,
+          "dependency_ids": [
+            127128996
+          ],
+          "edge": "explicit_dependency_at_ready",
+          "captured_ready_ties": 1
+        },
+        {
+          "event": 127128996,
+          "op": "mHC.ffn_post.read",
+          "path": "System/Cards/Card 0/Die 0/Core 0/SRAM",
+          "start_tick": 126215381,
+          "end_tick": 126215904,
+          "ready_tick": 126215381,
+          "dependency_ids": [
+            127128995,
+            78332084
+          ],
+          "edge": "combine_all_shards_at_ready",
+          "captured_ready_ties": 128
+        },
+        {
+          "event": 127128613,
+          "op": "moe.weighted_combine.writeback",
+          "path": "System/Cards/Card 0/Die 0/Core 0/SRAM",
+          "start_tick": 126215249,
+          "end_tick": 126215381,
+          "ready_tick": 126215249,
+          "dependency_ids": [
+            127128612
+          ],
+          "edge": "explicit_dependency_at_ready",
+          "captured_ready_ties": 1
+        },
+        {
+          "event": 127128612,
+          "op": "moe.weighted_combine",
+          "path": "System/Cards/Card 0/Die 0/Core 0/Vec",
+          "start_tick": 126198929,
+          "end_tick": 126215249,
+          "ready_tick": 126198929,
+          "dependency_ids": [
+            127128611
+          ],
+          "edge": "explicit_dependency_at_ready",
+          "captured_ready_ties": 1
+        },
+        {
+          "event": 127128611,
+          "op": "moe.weighted_combine.read",
+          "path": "System/Cards/Card 0/Die 0/Core 0/SRAM",
+          "start_tick": 126198197,
+          "end_tick": 126198929,
+          "ready_tick": 126198197,
+          "dependency_ids": [
+            127128610
+          ]
+        }
+      ],
+      "global_end_tick": 126755654,
+      "closing_cards": [
+        10
+      ]
+    },
+    {
+      "layer": 3,
+      "card": 0,
+      "residual_writes": 1024,
+      "latest_write_ties": 128,
+      "local_end_tick": 161811502,
+      "traced_service_us": 1.0881666666666667,
+      "edges": {
+        "explicit_dependency_at_ready": 4,
+        "combine_all_shards_at_ready": 1
+      },
+      "termination": {
+        "ready_producer_outside_timed_capture": 1
+      },
+      "return_gather": {
+        "source_dependencies": 162,
+        "first_input_ready_tick": 160564267,
+        "last_input_ready_tick": 160564267,
+        "source_read_complete_tick": 160574295,
+        "noc_start_tick": 161503931,
+        "noc_end_tick": 161739056,
+        "stores_ready_tick": 161739683,
+        "capture_links": 229,
+        "capture_stores": 126,
+        "link_queue_us": 14.08539393939394,
+        "link_service_us": 3.5625
+      },
+      "service_us_by_op": {
+        "mHC.ffn_post": 0.812939393939394,
+        "moe.weighted_combine": 0.24727272727272728,
+        "moe.weighted_combine.read": 0.01109090909090909,
+        "mHC.ffn_post.read": 0.007924242424242424,
+        "mHC.ffn_post.writeback": 0.00693939393939394,
+        "moe.weighted_combine.writeback": 0.002
+      },
+      "chain": [
+        {
+          "event": 165579705,
+          "op": "mHC.ffn_post.writeback",
+          "path": "System/Cards/Card 0/Die 0/Core 0/SRAM",
+          "start_tick": 161811044,
+          "end_tick": 161811502,
+          "ready_tick": 161811044,
+          "dependency_ids": [
+            165579704
+          ],
+          "edge": "explicit_dependency_at_ready",
+          "captured_ready_ties": 1
+        },
+        {
+          "event": 165579704,
+          "op": "mHC.ffn_post",
+          "path": "System/Cards/Card 0/Die 0/Core 0/Vec",
+          "start_tick": 161757390,
+          "end_tick": 161811044,
+          "ready_tick": 161757390,
+          "dependency_ids": [
+            165579703
+          ],
+          "edge": "explicit_dependency_at_ready",
+          "captured_ready_ties": 1
+        },
+        {
+          "event": 165579703,
+          "op": "mHC.ffn_post.read",
+          "path": "System/Cards/Card 0/Die 0/Core 0/SRAM",
+          "start_tick": 161756867,
+          "end_tick": 161757390,
+          "ready_tick": 161756867,
+          "dependency_ids": [
+            165579702,
+            127830367
+          ],
+          "edge": "combine_all_shards_at_ready",
+          "captured_ready_ties": 128
+        },
+        {
+          "event": 165579320,
+          "op": "moe.weighted_combine.writeback",
+          "path": "System/Cards/Card 0/Die 0/Core 0/SRAM",
+          "start_tick": 161756735,
+          "end_tick": 161756867,
+          "ready_tick": 161756735,
+          "dependency_ids": [
+            165579319
+          ],
+          "edge": "explicit_dependency_at_ready",
+          "captured_ready_ties": 1
+        },
+        {
+          "event": 165579319,
+          "op": "moe.weighted_combine",
+          "path": "System/Cards/Card 0/Die 0/Core 0/Vec",
+          "start_tick": 161740415,
+          "end_tick": 161756735,
+          "ready_tick": 161740415,
+          "dependency_ids": [
+            165579318
+          ],
+          "edge": "explicit_dependency_at_ready",
+          "captured_ready_ties": 1
+        },
+        {
+          "event": 165579318,
+          "op": "moe.weighted_combine.read",
+          "path": "System/Cards/Card 0/Die 0/Core 0/SRAM",
+          "start_tick": 161739683,
+          "end_tick": 161740415,
+          "ready_tick": 161739683,
+          "dependency_ids": [
+            165579317
+          ]
+        }
+      ],
+      "global_end_tick": 162881319,
+      "closing_cards": [
+        21
+      ]
+    },
+    {
+      "layer": 4,
+      "card": 0,
+      "residual_writes": 1024,
+      "latest_write_ties": 128,
+      "local_end_tick": 198490422,
+      "traced_service_us": 1.0881666666666667,
+      "edges": {
+        "explicit_dependency_at_ready": 4,
+        "combine_all_shards_at_ready": 1
+      },
+      "termination": {
+        "ready_producer_outside_timed_capture": 1
+      },
+      "return_gather": {
+        "source_dependencies": 164,
+        "first_input_ready_tick": 196774190,
+        "last_input_ready_tick": 196774190,
+        "source_read_complete_tick": 196794246,
+        "noc_start_tick": 198182851,
+        "noc_end_tick": 198417976,
+        "stores_ready_tick": 198418603,
+        "capture_links": 229,
+        "capture_stores": 126,
+        "link_queue_us": 21.039469696969697,
+        "link_service_us": 3.5625
+      },
+      "service_us_by_op": {
+        "mHC.ffn_post": 0.812939393939394,
+        "moe.weighted_combine": 0.24727272727272728,
+        "moe.weighted_combine.read": 0.01109090909090909,
+        "mHC.ffn_post.read": 0.007924242424242424,
+        "mHC.ffn_post.writeback": 0.00693939393939394,
+        "moe.weighted_combine.writeback": 0.002
+      },
+      "chain": [
+        {
+          "event": 204073090,
+          "op": "mHC.ffn_post.writeback",
+          "path": "System/Cards/Card 0/Die 0/Core 0/SRAM",
+          "start_tick": 198489964,
+          "end_tick": 198490422,
+          "ready_tick": 198489964,
+          "dependency_ids": [
+            204073089
+          ],
+          "edge": "explicit_dependency_at_ready",
+          "captured_ready_ties": 1
+        },
+        {
+          "event": 204073089,
+          "op": "mHC.ffn_post",
+          "path": "System/Cards/Card 0/Die 0/Core 0/Vec",
+          "start_tick": 198436310,
+          "end_tick": 198489964,
+          "ready_tick": 198436310,
+          "dependency_ids": [
+            204073088
+          ],
+          "edge": "explicit_dependency_at_ready",
+          "captured_ready_ties": 1
+        },
+        {
+          "event": 204073088,
+          "op": "mHC.ffn_post.read",
+          "path": "System/Cards/Card 0/Die 0/Core 0/SRAM",
+          "start_tick": 198435787,
+          "end_tick": 198436310,
+          "ready_tick": 198435787,
+          "dependency_ids": [
+            204073087,
+            166281074
+          ],
+          "edge": "combine_all_shards_at_ready",
+          "captured_ready_ties": 128
+        },
+        {
+          "event": 204072705,
+          "op": "moe.weighted_combine.writeback",
+          "path": "System/Cards/Card 0/Die 0/Core 0/SRAM",
+          "start_tick": 198435655,
+          "end_tick": 198435787,
+          "ready_tick": 198435655,
+          "dependency_ids": [
+            204072704
+          ],
+          "edge": "explicit_dependency_at_ready",
+          "captured_ready_ties": 1
+        },
+        {
+          "event": 204072704,
+          "op": "moe.weighted_combine",
+          "path": "System/Cards/Card 0/Die 0/Core 0/Vec",
+          "start_tick": 198419335,
+          "end_tick": 198435655,
+          "ready_tick": 198419335,
+          "dependency_ids": [
+            204072703
+          ],
+          "edge": "explicit_dependency_at_ready",
+          "captured_ready_ties": 1
+        },
+        {
+          "event": 204072703,
+          "op": "moe.weighted_combine.read",
+          "path": "System/Cards/Card 0/Die 0/Core 0/SRAM",
+          "start_tick": 198418603,
+          "end_tick": 198419335,
+          "ready_tick": 198418603,
+          "dependency_ids": [
+            204072702
+          ]
+        }
+      ],
+      "global_end_tick": 198920718,
+      "closing_cards": [
+        19
+      ]
+    }
+  ]
+}

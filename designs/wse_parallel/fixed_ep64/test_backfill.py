@@ -8,6 +8,7 @@ from collections import defaultdict
 from comparison.reservations import Reservations
 from comparison.scheduler import Scheduler, Done
 from comparison.topology import resources
+from fast_runtime.fabric import at_clock, service_clock
 from .test_network import H
 from .test_mapping import M
 from .workload import Workload
@@ -68,6 +69,33 @@ class Backfill(unittest.TestCase):
             events=sorted(t.events,key=lambda x:x['start_tick'])
             self.assertLess(events[0]['end_tick'],100)
             self.assertLessEqual(events[0]['end_tick'],events[1]['start_tick'])
+
+    def test_transfer_window_matches_absolute_calendar_times(self):
+        calendar, active = (20,3,11), 16
+        links = [('a',0,1,0,2), ('b',1,2,7,4), ('c',1,3,47,3)]
+        for policy in ('append','gap_backfill'):
+            s = scheduler(policy=policy)
+            occupied = dict(a=[(25,60),(143,175)], b=[(60,80)], c=[(136,163)])
+            for key, intervals in occupied.items():
+                for start,end in intervals:
+                    if s.reservations:
+                        s.reservations.reserve(key,start,end)
+                    else:
+                        s.free[key] = end
+
+            # Use absolute times to check shifts across multiple periods.
+            def absolute_span(t):
+                return max(at_clock(service_clock(t+offset,calendar)+active,calendar)-t-offset
+                           for _,_,_,offset,_ in links)
+
+            for ready in range(185):
+                if s.reservations:
+                    expected = s.common_window(ready,[(key,o,f) for key,_,_,o,f in links],
+                                               absolute_span)
+                else:
+                    launch = max(ready,max(s.free[key]-o for key,_,_,o,_ in links))
+                    expected = launch,absolute_span(launch)
+                self.assertEqual(s.transfer_window(links,ready,active,calendar,False),expected)
 
     def test_network_capture_and_overlap(self):
         a,b=scheduler(),scheduler(True)

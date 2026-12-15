@@ -41,11 +41,19 @@ def prefetch_immutable_prefix(w, card, prefix, acquired, layout):
         complete = shared//TILE*TILE
         mx_size = complete*MX_KEY_BYTES
         tail = shared-complete
-        assert mx_size+tail*HEAD_DIM*2 <= layout['immutable_prefix_per_core']
+        mx_tail = 'query' not in layout['bank_fields']
+        tail_stride = MX_KEY_BYTES if mx_tail else HEAD_DIM*2
+        assert mx_size+tail*tail_stride <= layout['immutable_prefix_per_core']
         mx = w.stage(card,'index.prefix_fp4_widen',staged,complete*len(MAIN)*HEAD_DIM*3,
                      complete*len(MAIN)*68,cores=MAIN,output_bytes=mx_size*len(MAIN),
                      input_offset_bytes=packed['offset'],workspace_offset_bytes=0,
                      scale_offset_bytes=complete*HEAD_DIM,value_dtype='fp8_e4m3',scale_dtype='e8m0')
+        if mx_tail:
+            tail_mx = w.stage(card,'index.prefix_tail_fp4_widen',staged,tail*len(MAIN)*HEAD_DIM*3,
+                              tail*len(MAIN)*68,cores=MAIN,output_bytes=tail*MX_KEY_BYTES*len(MAIN),
+                              input_offset_bytes=packed['offset']+complete*68,workspace_offset_bytes=mx_size,
+                              value_dtype='fp8_e4m3',scale_dtype='e8m0')
+            return mx,tail_mx
         bf16 = w.stage(card,'index.query_key_dequant',staged,tail*len(MAIN)*HEAD_DIM*2,
                        tail*len(MAIN)*68,cores=MAIN,output_bytes=tail*len(MAIN)*HEAD_DIM*2,
                        input_offset_bytes=packed['offset']+complete*68,workspace_offset_bytes=mx_size,
@@ -76,7 +84,9 @@ def score_index_span(w, card, rows, layout, positions, first, count, deps, scope
     n = count*len(MAIN)
     traffic = rows*n*HEAD_DIM*2
     operand_reads = {}
-    mx = scope=='immutable_prefix_tiles' and 'query_mx' in layout['bank_fields']
+    fields = layout['bank_fields']
+    mx_tail = scope=='private_tail_tiles' and 'query_mx' in fields and 'query' not in fields
+    mx = mx_tail or (scope=='immutable_prefix_tiles' and 'query_mx' in fields)
     key_stride = MX_KEY_BYTES if mx else HEAD_DIM*2
     peak = None
     query_window = WINDOW
@@ -109,7 +119,9 @@ def score_index_span(w, card, rows, layout, positions, first, count, deps, scope
         operand_reads.update(index_key_loads_per_tile=key_loads,
                              index_key_bytes_per_core=key_bytes//len(MAIN),
                              index_query_bytes_per_core=query_bytes//len(MAIN))
-    if scope=='private_tail_tiles' and 'query_mx' in layout['bank_fields']:
+    if mx_tail:
+        traffic = rows*n*key_stride+rows*HEADS*key_stride*(n//TILE)
+    elif scope=='private_tail_tiles' and 'query_mx' in layout['bank_fields']:
         traffic += rows*HEADS*HEAD_DIM*2*(n//TILE)
     return w.stage(card,'index.score',deps,2*rows*HEADS*HEAD_DIM*n,traffic,
                    unit='Cube',dtype='mxfp8' if mx else 'bf16',cores=MAIN,shape=[rows,HEADS,HEAD_DIM,n],
@@ -144,6 +156,17 @@ def distribute_mx_query(w, card, layer, rows, query, layout):
                        cores=tuple(c for c,_ in shards),per_core=parts,outputs=sizes,
                        staging_output_offset_bytes=offset,quant_block=32,scale_dtype='e8m0',
                        output_columns_by_lane=[tiles for _,tiles in shards])
+    if w.h.get('nohbm_index_query_multicast'):
+        # The N64 shards are disjoint even when adjacent shards of one head
+        # have different producers. Preserve their original offsets at every
+        # scanner and charge each source once per shared multicast edge.
+        sources = tuple((core,size) for (core,_),size in zip(shards,sizes,strict=True))
+        moves = [(core,target,size) for core,size in sources for target in MAIN]
+        return w.direct_hbm.copy(
+            card,moves,[prepared],'index.mx_query_multicast','index_query',
+            multicast=True,copy_local=True,staging_offset_bytes=offset,
+            output_columns_by_source=tuple((core,tiles) for core,tiles in shards),
+            output_layout='query, head, dimension')
     fragments = [(core,size) for (core,_),size in zip(shards,sizes) if core!=root]
     reads = [s.memory(card,size,[prepared],'index.mx_query_fragment_read',hbm=False,core=core,
                       staging_offset_bytes=offset) for core,size in fragments]

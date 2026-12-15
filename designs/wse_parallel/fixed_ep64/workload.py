@@ -4,6 +4,7 @@ M32/K128/N64 template counts are aggregated, with explicit M-tail padding,
 per-core N tiles and Vec K-reduction. Routed weights are physically resident.
 """
 import math
+from array import array
 from collections import defaultdict
 from heapq import heappop, heappush
 import numpy as np
@@ -16,6 +17,8 @@ from .compression_projection import COMPRESSION_DIE_CORES, compression_split_ena
 from .network import hbm_router
 from .pipeline import bank_layout, route_ready_groups
 from .vector_cost import vector_workers
+from .attention_reductions import column_projection_layers, die_projection_groups, output_projection_column_workers
+from .attention_dataflow import distributed_qa_workers
 
 class Workload(PreviousWorkload):
     def __init__(self,h,m,batch,capture=False,scheduling_policy="gap_backfill",pipeline_policy="serial"):
@@ -33,13 +36,21 @@ class Workload(PreviousWorkload):
             raise ValueError('source-ready returns require expert_streaming')
         self.route_group_masks=[]
         self.route_row_groups=[]
+        self.return_row_ids=[]
         self.relay_row_records=[]
         relay_flag=h.get('moe_server_relay_dispatch',False)
         relay_duplicates=h.get('moe_relay_duplicate_rows',False)
+        direct_window_rows = h.get('nohbm_direct_dispatch_window_rows',0)
         if relay_flag:
             from .server_dispatch import CARDS_PER_SERVER, RELAY_ROW, dispatch_window
             if h.get('moe_split_dispatch'):
                 raise ValueError('server relay owns the cross-server dispatch windows')
+        if direct_window_rows:
+            from .server_dispatch import WAVE_ROWS
+            if (not (h.get('no_hbm') and relay_flag and relay_duplicates and h.get('moe_receiver_append'))
+                    or direct_window_rows<0 or direct_window_rows%WAVE_ROWS):
+                raise ValueError('direct dispatch windows require no HBM, duplicate-only relay, '
+                                 'receiver append and whole producer waves')
         stream_returns=h.get('moe_stream_return_tiles',False)
         if stream_returns and (combine_rows<4 or not h.get('return_ready_order')):
             raise ValueError('streamed return tiles require ready-order returns and combine groups of at least four rows')
@@ -51,9 +62,11 @@ class Workload(PreviousWorkload):
                 draft=layer>=40;ne,top,q=(128,3,self.b*3) if draft else (384,6,self.b*4)
                 split_dispatch = (not draft and h.get('moe_split_dispatch',False)
                                   and (not split_entry_only or layer==0))
+                direct_windows = (q+direct_window_rows-1)//direct_window_rows if direct_window_rows else 0
                 route={};totals=np.zeros((64,3 if draft else 7),dtype=np.int64)
                 group_masks={}
                 row_order={} if stream_returns and not draft else None
+                return_ids={} if h.get('nohbm_return_inbox') and not draft else None
                 relay_records={} if relay_flag and not draft else None
                 for owner in range(64):
                     # Uniform starting expert, fixed coprime spacing: distinct top-k.
@@ -61,6 +74,7 @@ class Workload(PreviousWorkload):
                     counts=defaultdict(int)
                     masks=defaultdict(int)
                     groups=defaultdict(bytearray) if row_order is not None else None
+                    row_ids=defaultdict(lambda: array('H')) if return_ids is not None else None
                     relay_tokens=defaultdict(list) if relay_records is not None else None
                     encoded=bytearray() if relay_records is not None else None
                     for qi,row in enumerate(ids):
@@ -77,12 +91,17 @@ class Workload(PreviousWorkload):
                                 if server in visited:
                                     duplicate_servers.add(server)
                                 visited.add(server)
-                        for card,slot in placements:
+                        for rank,(card,slot) in enumerate(placements):
                             if (relay_tokens is not None and card//CARDS_PER_SERVER!=owner//CARDS_PER_SERVER
                                     and (duplicate_servers is None or card//CARDS_PER_SERVER in duplicate_servers)):
                                 window=dispatch_window(qi,card//CARDS_PER_SERVER,relay_tokens)
                                 bucket=(card,slot,window)
                                 encoded.extend(RELAY_ROW.pack(qi,card,slot,window))
+                            elif (relay_tokens is not None and direct_windows>1
+                                  and card//CARDS_PER_SERVER != owner//CARDS_PER_SERVER):
+                                # Relay windows are nonnegative. Keep direct windows in
+                                # producer order without sharing the relay inbox claims.
+                                bucket=(card,slot,qi//direct_window_rows-direct_windows)
                             else:
                                 bucket = (card,slot,qi//128) if split_dispatch else (card,slot)
                             counts[bucket]+=1;totals[card,slot]+=1
@@ -90,8 +109,12 @@ class Workload(PreviousWorkload):
                                 masks[bucket] |= group_bit
                             if groups is not None:
                                 groups[bucket].append(qi//combine_rows)
+                            if row_ids is not None:
+                                row_ids[bucket].append(qi*top+rank)
                     if row_order is not None:
                         row_order[owner] = b''.join(groups[key] for key in counts)
+                    if return_ids is not None:
+                        return_ids[owner] = row_ids
                     if relay_records is not None:
                         relay_records[owner]=bytes(encoded)
                     route[owner]=dict(counts)
@@ -99,6 +122,8 @@ class Workload(PreviousWorkload):
                         group_masks[owner]=dict(masks)
                 assert int(totals.sum())==64*q*top
                 self.routing.append(route);self.route_totals.append(totals)
+                if h.get('nohbm_return_inbox'):
+                    self.return_row_ids.append(return_ids)
                 if relay_flag:
                     self.relay_row_records.append(relay_records)
                 if stream_returns:
@@ -148,7 +173,15 @@ class Workload(PreviousWorkload):
             for name,k,n,dt,cores in [('q_a',5120,1280,'fp8',MAIN),('kv',5120,512,'fp8',GROUPS[0]),
                 ('wo_b',8192,5120,'fp8',MAIN),('mhc_attn',20480,24,'fp32',GROUPS[0]),
                 ('mhc_ffn',20480,24,'fp32',GROUPS[0]),('router',5120,128 if layer>=40 else 384,'fp32',GROUPS[0])]:
-                if name == 'wo_b' and self.h.get('attention_wo_b_split_k', False):
+                if name == 'q_a' and layer<40 and self.h.get('nohbm_qa_distributed'):
+                    yield f'{layer}.q_a',k,n,dt,distributed_qa_workers()
+                elif name == 'wo_b' and layer in column_projection_layers(self.h):
+                    yield f'{layer}.wo_b',k,n,dt,output_projection_column_workers()
+                elif name == 'wo_b' and layer==2 and self.h.get('nohbm_wo_b_l2_die_k'):
+                    groups = die_projection_groups()
+                    for group,lanes in enumerate(groups):
+                        yield f'{layer}.wo_b.{group}',k//len(groups),n,dt,lanes
+                elif name == 'wo_b' and self.h.get('attention_wo_b_split_k', False):
                     for group, lanes in enumerate(GROUPS):
                         yield f'{layer}.wo_b.{group}', k//len(GROUPS), n, dt, lanes
                 elif name == 'router' and layer < 40 and self.h.get('moe_router_split_k'):
@@ -201,8 +234,9 @@ class Workload(PreviousWorkload):
         reserve=sum(self.h[k] for k in ('core_code_bytes','core_stack_bytes','core_workspace_bytes','core_staging_bytes','core_comm_bytes'))
         for c in range(136):
             for label,key in [('code','core_code_bytes'),('stack','core_stack_bytes'),('workspace','core_workspace_bytes'),('double_buffer','core_staging_bytes'),('communication','core_comm_bytes')]:allocate(c,label,self.h[key],'reserved')
-        # Immutable prefix index working set on auxiliary cores, owner HBM authoritative.
-        index=(3*(126976//2)+126976)*68
+        # Keep the immutable keys used by this window on the auxiliary cores.
+        index_rows = 126976//2 if self.h.get('nohbm_archive_inactive_kv') else 3*(126976//2)+126976
+        index=index_rows*68
         for i,c in enumerate(AUX):allocate(c,'shared_index_prefix',split(index,8,i),'index_cache')
         for name,k,n,dt,cores in self.specs():
             shards=columns(n,len(cores));entry=[]
@@ -217,7 +251,8 @@ class Workload(PreviousWorkload):
                 size=sum(packed(local_k,pad,dt) for _,_,pad in shards[i])
                 is_shared='.shared.' in name;budget=self.h['shared_weight_budget_per_core'] if is_shared else self.h['public_weight_budget_per_core']
                 spent=shared[c] if is_shared else public[c]
-                resident=bool(size and spent+align(size)<=budget and align(usage[c])+align(size)<=self.h['sram_bytes_per_core'])
+                resident=bool(not self.h.get('no_hbm') and size and spent+align(size)<=budget
+                              and align(usage[c])+align(size)<=self.h['sram_bytes_per_core'])
                 if resident:
                     delta=allocate(c,name,size,'shared_weight' if is_shared else 'public_weight')
                     if is_shared:shared[c]+=delta
@@ -232,11 +267,14 @@ class Workload(PreviousWorkload):
         swa=self.b*43*136*528
         dense=9846748608+1340866560+114247680+7932874632-3*128*18800640
         routed_hbm=(40*7+3*3)*18800640
-        # A full private index merge and MoE input/output spool. Same address
-        # layout is reserved for b=256 at all six points; valid sizes vary only.
-        spool=256*4*136*512*8+256*4*6*5120*4
+        # The fixed b=256 layout serves the HBM sweep. The optional no-HBM
+        # placement sizes the same two regions for its actual token count.
+        spool_tokens = 4*(self.b if self.h.get('nohbm_rightsize_workspace') else 256)
+        spool=spool_tokens*136*512*8+spool_tokens*6*5120*4
         hbm=dense+routed_hbm+202758032400//64+kv+swa+spool
-        assert max(usage)<=100000000 and hbm<=128000000000
+        assert max(usage)<=self.h['sram_bytes_per_core']
+        if not self.h.get('no_hbm'):
+            assert hbm<=self.h['hbm_bytes_per_card']
         rows=[{'core':c,'group':next((g for g,cs in enumerate(GROUPS) if c in cs),None),'role':'matrix' if c in MAIN else 'auxiliary','routed_fp4_scales':routed[c],'public_weights':public[c],'shared_weights':shared[c],'total':usage[c]} for c in range(136)]
         return {'within_capacity':True,'per_card_hbm_bytes':hbm,'per_card_sram_bytes':sum(usage),'per_core':rows,
                 'routed_fp4_scales_resident':sum(routed),'public_resident':sum(public),'shared_resident':sum(shared),
@@ -244,7 +282,7 @@ class Workload(PreviousWorkload):
                 'kv_bytes':kv,'swa_bytes':swa,'hb_workspace_spool':spool,'index_prefix_sram':index,
                 'fixed_placement_across_batches':True,'init_minimum_seconds':sum(usage)/10e12,'initialization_measured':False}
 
-    def stage(self,card,name,deps,flops,traffic,*,unit='Vec',dtype='bf16',shape=None,cores=None,per_core=None,output_bytes=None,outputs=None,kv_formats=None,cube_flops_per_cycle=None,cube_launches=1,**meta):
+    def stage(self,card,name,deps,flops,traffic,*,unit='Vec',dtype='bf16',shape=None,cores=None,per_core=None,output_bytes=None,outputs=None,kv_formats=None,cube_flops_per_cycle=None,cube_launches=1,staging_output_spans=None,**meta):
         cores=tuple(cores or self.current_cores);s=self.s;deps=tuple(deps)
         parts=per_core or [(split(int(flops),len(cores),i),split(int(traffic),len(cores),i)) for i in range(len(cores))]
         if self.h.get('mhc_distributed_norm') and s.context.get('layer_id',40)<40 and name in (
@@ -274,9 +312,13 @@ class Workload(PreviousWorkload):
                 ct=max(workers)
             written=outputs[i] if outputs is not None else split(output_bytes,len(cores),i) if output_bytes is not None else math.ceil(n/8)
             wt=40+math.ceil(written*66e9/self.h['sram_Bps_per_core'])
+            if staging_output_spans is not None:
+                assert len(cores)==1 and sum(size for _,size in staging_output_spans)==written
+                wt=sum(40+math.ceil(size*66e9/self.h['sram_Bps_per_core']) for _,size in staging_output_spans)
+            write_port=key+('/SRAM' if self.h.get('no_hbm') else '/MEM')
             if not s.capture or s.context.get('iteration_id')!=1:
                 t=ready
-                for resource,duration,nb,ff in [(key+'/SRAM',read_ticks,n,0),(key+'/'+unit,ct,0,f),(key+'/MEM',wt,written,0)]:
+                for resource,duration,nb,ff in [(key+'/SRAM',read_ticks,n,0),(key+'/'+unit,ct,0,f),(write_port,wt,written,0)]:
                     start,end=s.allocate(resource,t,duration);st=s.stats[resource]
                     st['bytes']+=nb;st['flops']+=ff;st['busy_ticks']+=duration;st['queue_ticks']+=start-t;st['events']+=1;t=end
                 s.count+=3;ends.append(Done(s.count-1,t))
@@ -285,10 +327,13 @@ class Workload(PreviousWorkload):
                 if 'output_columns_by_lane' in cm:cm['output_columns']=cm.pop('output_columns_by_lane')[i]
                 if 'staging_output_offsets' in cm:cm['staging_output_offset_bytes']=cm.pop('staging_output_offsets')[c]
                 if 'staging_input_offsets' in cm:cm['staging_input_offset_bytes']=cm.pop('staging_input_offsets')[c]
+                if 'staging_selected_offsets' in cm:cm['staging_selected_offset_bytes']=cm.pop('staging_selected_offsets')[c]
                 read=s.event(name+'.read',key+'/SRAM',deps,ticks=read_ticks,nbytes=n,**cm)
                 task=s.event(name,key+'/'+unit,[read],ticks=ct,flops=f,dtype=dtype,tensor_tile_range={'core_partition':i,'cores':len(cores),'shape':shape},
                              vec_worker_ticks=workers,estimate_source='SSM tile calibration' if workers else 'fixed template analytical per-core cost',**cm)
-                ends.append(s.event(name+'.writeback',key+'/MEM',[task],ticks=wt,nbytes=written,**cm))
+                if staging_output_spans is not None:
+                    cm['staging_output_spans'] = staging_output_spans
+                ends.append(s.event(name+'.writeback',write_port,[task],ticks=wt,nbytes=written,**cm))
         return s.join(name+'.all_shards',ends or deps)
 
     def fetch_to(self,card,nbytes,deps,name,cores,**meta):
@@ -678,6 +723,8 @@ class Workload(PreviousWorkload):
         tile_rows=self.h.get('combine_tile_rows',0)
         masks=self.route_group_masks[self.route_cursor] if tile_rows else None
         row_groups = self.route_row_groups[self.route_cursor] if self.route_row_groups else None
+        single_wave_returns = not draft and self.h.get('moe_return_single_wave_packets')
+        return_ids = self.return_row_ids[self.route_cursor] if self.return_row_ids else None
         self.route_cursor+=1
         routes,shared,source_spools=self.prepare_moe_inputs(inputs,q,draft,layer)
         inbox=defaultdict(list);buckets=defaultdict(list)
@@ -767,19 +814,32 @@ class Workload(PreviousWorkload):
                         cursor += count
                         continue
                     deps,meta=return_inputs(key,count)
+                    if return_ids is not None:
+                        meta['return_row_ids'] = tuple(return_ids[owner][bucket])
+                        meta['return_map_first'] = cursor
                     ready=max(d.end for d in deps)
                     if fragments_by_owner is not None:
-                        if len(deps)>1 and min(d.end for d in deps)<ready:
+                        mask = masks[owner][bucket]
+                        split_consumer = single_wave_returns and (mask & (mask-1))
+                        if split_consumer or (len(deps)>1 and min(d.end for d in deps)<ready):
                             _,outputs=streamed[key[1:3]]
                             fragments = stream_return_fragments(
-                                meta['output_row_offset'],row_groups[owner][cursor:cursor+count],outputs)
+                                meta['output_row_offset'],row_groups[owner][cursor:cursor+count],outputs,
+                                single_wave=single_wave_returns)
                             assert sum(n for _,n,_,_ in fragments)==count
+                            if split_consumer:
+                                ps = self.pipeline_stats
+                                ps['single_wave_split_buckets'] = ps.get('single_wave_split_buckets',0)+1
                             self.pipeline_stats['stream_return_buckets'] += 1
                             self.pipeline_stats['stream_return_fragments'] += len(fragments)
                             for i,(offset,n,done,mask) in enumerate(fragments):
                                 fragment=return_fragment_key(key,i)
                                 info=dict(meta,output_row_offset=offset,output_rows=n,
                                           return_tile_fragment=i,token_group_mask=mask)
+                                if return_ids is not None:
+                                    start = offset-meta['output_row_offset']
+                                    info['return_row_ids'] = meta['return_row_ids'][start:start+n]
+                                    info['return_map_first'] = cursor+start
                                 pending.append((done.end,fragment,n,[done],info))
                                 fragments_by_owner[owner].append((fragment,mask))
                                 if done.end<ready:
@@ -787,13 +847,15 @@ class Workload(PreviousWorkload):
                                     self.pipeline_stats['stream_return_lead_ticks'] += (ready-done.end)*n
                             cursor += count
                             continue
-                        fragments_by_owner[owner].append((key,masks[owner][bucket]))
+                        fragments_by_owner[owner].append((key,mask))
                         cursor += count
                     if self.h.get('moe_return_early_wave_priority') and not draft:
                         meta['token_group_mask'] = masks[owner][bucket]
                     pending.append((ready,key,count,deps,meta))
                 if row_groups is not None:
                     assert cursor==len(row_groups[owner])
+            if single_wave_returns:
+                assert all(meta['token_group_mask'].bit_count()==1 for _,_,_,_,meta in pending)
             # Static output-ready timestamps are already known here. Reserve the
             # finite endpoints in release order, before unrelated late buckets
             # can lease their slots. Tie-break by stable bucket identity.

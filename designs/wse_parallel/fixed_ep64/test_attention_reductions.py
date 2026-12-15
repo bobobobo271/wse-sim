@@ -158,13 +158,13 @@ class AttentionReductionsTest(unittest.TestCase):
                  index_keep_prefix_tile=True,index_keep_query_pairs=True,
                  ssm_vector=dict(pes=4,tile_elements=1024,fp4_cycles=130,fp8_cycles=129,cast_cycles=45))
         runs = []
-        for enabled in (False,True):
-            w = PeerReturnWorkload(dict(h,index_mx_prefix=enabled),M,512,True)
+        for enabled,mx_tail in ((False,False),(True,False),(True,True)):
+            w = PeerReturnWorkload(dict(h,index_mx_prefix=enabled,nohbm_index_mx_tail=mx_tail),M,512,True)
             w.s.context = dict(layer_id=2,iteration_id=1)
             done = w.attention(0,w.s.join('fixture.initial',[]),2,32,False)
             self.assertLessEqual(max(w.s.free.values()),done.end)
             runs.append(w)
-        base,mx = runs
+        base,mx,mx_all = runs
         events = mx.s.events
         by_id = {e['event_id']:e for e in events}
 
@@ -199,6 +199,19 @@ class AttentionReductionsTest(unittest.TestCase):
         self.assertEqual(mx.ledger['index.final_merge_topk'],base.ledger['index.final_merge_topk'])
         for counter in ('read_bytes','write_bytes'):
             self.assertEqual(mx.direct_hbm.stats[counter],base.direct_hbm.stats[counter])
+
+        all_events = mx_all.s.events
+        self.assertNotIn('index.query_mx_to_bf16',mx_all.ledger)
+        full_tail = next(e for e in all_events if e['op_name']=='index.score'
+                         and e['index_score_scope']=='private_tail_tiles'
+                         and e['resource'].endswith('/Core 0/Cube'))
+        self.assertEqual(full_tail['dtype'],'mxfp8')
+        self.assertEqual(full_tail['index_key_count_per_core'],64)
+        self.assertGreaterEqual(full_tail['start_tick'],
+                                max(e['end_tick'] for e in all_events if e['op_name'] in (
+                                    'index.private_fp4_widen.writeback','index.prefix_tail_fp4_widen.writeback')))
+        self.assertEqual(mx_all.ledger['index.score']['FLOPs'],mx.ledger['index.score']['FLOPs'])
+        self.assertEqual(mx_all.ledger['index.final_merge_topk'],mx.ledger['index.final_merge_topk'])
 
     def test_streamed_kv_waits_for_only_the_selected_query_and_shared_history(self):
         h = dict(H,combine_tile_rows=32,index_prefix_merge=True,index_full_scan_two_banks=True,
@@ -442,15 +455,16 @@ class AttentionReductionsTest(unittest.TestCase):
         golden = activations.astype(np.float64) @ weights.astype(np.float64)
         sum_abs = np.abs(activations.astype(np.float64)) @ np.abs(weights.astype(np.float64))
         parts = [a @ b for a, b in zip(np.split(activations, 8, axis=1), np.split(weights, 8, axis=0))]
-        reduced = np.sum(parts, axis=0, dtype=np.float32)
         # FP32 roundoff bound for a length-1024 subtotal and the final 8-term sum.
         u = 2.0**-24
         gamma = (1024+8) * u / (1-(1024+8)*u)
-        np.testing.assert_array_less(np.abs(reduced.astype(np.float64)-golden), gamma*sum_abs)
-        result = bf16_round(reduced)
-        half_bf16_ulp = np.ldexp(np.ones_like(golden), np.frexp(np.abs(reduced))[1]-9)
-        np.testing.assert_array_less(np.abs(result.astype(np.float64)-golden),
-                                     gamma*sum_abs + half_bf16_ulp + np.finfo(np.float32).tiny)
+        for values in (parts, [parts[g]+parts[g+1] for g in range(0,8,2)]):
+            reduced = np.sum(values, axis=0, dtype=np.float32)
+            np.testing.assert_array_less(np.abs(reduced.astype(np.float64)-golden), gamma*sum_abs)
+            result = bf16_round(reduced)
+            half_bf16_ulp = np.ldexp(np.ones_like(golden), np.frexp(np.abs(reduced))[1]-9)
+            np.testing.assert_array_less(np.abs(result.astype(np.float64)-golden),
+                                         gamma*sum_abs + half_bf16_ulp + np.finfo(np.float32).tiny)
 
     def test_projection_reduces_at_each_residual_column_owner(self):
         h = dict(H, combine_tile_rows=32, attention_wo_b_split_k=True,

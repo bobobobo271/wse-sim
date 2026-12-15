@@ -45,7 +45,8 @@ class GemmPipelineMixin:
         row['FLOPs'] += flops; row['logical_bytes'] += traffic; row['calls'] += 1
         if not s.capture or s.context.get('iteration_id') != 1:
             ready = max((d.end for d in deps), default=0)
-            for suffix, duration, nb, f in zip(('SRAM', unit, 'MEM'), costs,
+            write_unit = 'SRAM' if h.get('no_hbm') else 'MEM'
+            for suffix, duration, nb, f in zip(('SRAM', unit, write_unit), costs,
                                               (traffic, 0, written), (0, flops, 0)):
                 start, end = s.allocate(key + '/' + suffix, ready, duration)
                 stat = s.stats[key + '/' + suffix]

@@ -20,7 +20,8 @@ class WeightCacheMixin:
         for row in self.memory['per_core']:
             core = row['core']
             start = (row['total'] + 4095) // 4096 * 4096
-            cap = max(0, min(4 * 1024**2, self.h['sram_bytes_per_core'] - start) // BLOCK * BLOCK)
+            cap = 0 if self.h.get('no_hbm') else max(
+                0, min(4 * 1024**2, self.h['sram_bytes_per_core'] - start) // BLOCK * BLOCK)
             self.weight_cache_caps[core] = cap
             self.allocations.append(dict(core=core, tensor='temporary_weight_cache', category='cache', offset=start, valid_bytes=cap, allocated_bytes=cap))
             row['temporary_weight_cache'] = cap

@@ -1,5 +1,6 @@
 """Compare tiled kernels on the fixed cold B64 prefix or full decode step."""
 import argparse
+from collections import Counter
 import gzip
 import hashlib
 import json
@@ -21,10 +22,12 @@ def resource_utilization(scheduler, model_ticks):
     """Report directional wire-rate use and reserved link time separately."""
     links = {}
     unit_busy = dict.fromkeys(('Cube','Vec'),0)
+    peak_unit = dict.fromkeys(unit_busy, (0, ''))
     for key, stat in scheduler.stats.items():
         unit = key.rsplit('/',1)[-1]
         if unit in unit_busy:
             unit_busy[unit] += stat['busy_ticks']
+            peak_unit[unit] = max(peak_unit[unit], (stat['busy_ticks'], key))
         resource = scheduler.resources[key]
         if resource['kind'] != 'link' or not stat['bytes']:
             continue
@@ -47,10 +50,23 @@ def resource_utilization(scheduler, model_ticks):
         links.setdefault(family,[]).append(row)
     cards = scheduler.hw['cards']
     units = {'Cube':cards*128,'Vec':cards*136}
+    shared_ports = links.get('server_shared_port', [])
+    direction_bytes = Counter()
+    for row in shared_ports:
+        identity = row['path'].split('/')[2]
+        direction_bytes[identity + ' ' + row['path'].rsplit(' ', 1)[1]] += row['wire_bytes']
+    server_rate = scheduler.hw.get('server_uplink_wire_Bps')
     return dict(model_ticks=model_ticks,
                 whole_system_unit_busy={k:dict(unit_count=units[k],busy_ticks=v,
-                                             fraction=v/(units[k]*model_ticks))
+                                             fraction=v/(units[k]*model_ticks),
+                                             peak_unit_path=peak_unit[k][1],
+                                             peak_unit_busy_ticks=peak_unit[k][0])
                                         for k,v in unit_busy.items()},
+                server_wire_floor=dict(direction_bytes=dict(sorted(direction_bytes.items())),
+                                       busiest_port_seconds=max((r['wire_bytes']/r['raw_Bps']
+                                                                for r in shared_ports), default=0),
+                                       busiest_server_direction_seconds=max(direction_bytes.values(), default=0)
+                                       / server_rate if server_rate else None),
                 link_families={k:dict(active_links=len(rows),
                                       busiest_by_wire_rate=sorted(rows,key=lambda r:(-r['wire_utilization'],r['path']))[:4])
                                for k,rows in links.items()})
@@ -114,7 +130,31 @@ def run(reference, case, output, capture_card0=False, ssm_vector=None, combine_t
         moe_interleave_reserve_dispatch_slots=False, expert_pair_wait_us=0,
         moe_interleave_ready_experts=False, moe_return_focus_wave=False,
         index_prefix_before_returns=False, index_private_keys_from_append=False,
-        expert_bf16_m16_tail=False):
+        expert_bf16_m16_tail=False, no_hbm=None, nohbm_expert_inbox=False, nohbm_shared_input=False,
+        moe_balance_server_ports=False, nohbm_die_selected_kv=False,
+        nohbm_direct_attention_reductions=False, nohbm_rightsize_workspace=False, nohbm_die_swa=False,
+        nohbm_direct_index=False, nohbm_index_return_disjoint=False, nohbm_stripe_kv_history=False,
+        nohbm_kv_fill_fanout=False, nohbm_engram_projection_sram=False, nohbm_coalesced_output=False,
+        nohbm_expanded_kv_waves=0, nohbm_compact_expanded_kv=False, nohbm_return_inbox=False,
+        nohbm_die_output_reduce=False, nohbm_engram_coalesced_input=False,
+        nohbm_balance_kv_history_banks=False, nohbm_replicate_l2_kv=False,
+        nohbm_early_selected_kv=False, nohbm_engram_row_trace=None, moe_return_single_wave_packets=False,
+        nohbm_engram_hot_rows=None, nohbm_engram_input_slots=1, nohbm_engram_source_multicast=False,
+        nohbm_engram_segmented_multicast=False, nohbm_return_mxfp8=False, nohbm_return_mxfp8_shards=False,
+        nohbm_return_inbox_early=False, nohbm_index_mx_tail=False, nohbm_index_early_exchange=False,
+        nohbm_read_retained_kv_in_place=False, nohbm_l2_body_replicas_only=False,
+        nohbm_return_unpack_on_bank=False, nohbm_archive_inactive_kv=False,
+        nohbm_direct_dispatch_window_rows=0, nohbm_index_query_multicast=False,
+        nohbm_wo_b_column_shards=(), nohbm_qa_multicast=False, nohbm_qa_distributed=False,
+        nohbm_index_incremental_topk=False, nohbm_expanded_kv_wave_ids=(),
+        nohbm_l2_cold_prefix_rows=0, nohbm_l2_restore_layer=0,
+        nohbm_expert_activation_multicast=False, nohbm_l2_query_pipeline=False,
+        nohbm_l2_direct_owner_gather=False, nohbm_l2_share_expansion=False, nohbm_weight_staging_bytes=None,
+        nohbm_reused_kv_query_pipeline=False, nohbm_engram_project_before_returns=False,
+        nohbm_wo_b_l2_die_k=False, nohbm_l2_retained_in_place=False, nohbm_l2_share_expansion_rows=512,
+        nohbm_expert_a_prefetch=False, nohbm_expert_down_m16_tail=False,
+        nohbm_prefetch_shared_combine=False, nohbm_per_core_weight_staging=False,
+        nohbm_kv_reuse_engram_sram=False):
     raw = reference.read_bytes()
     frozen = json.loads(raw)
     h = frozen['hardware']
@@ -161,6 +201,11 @@ def run(reference, case, output, capture_card0=False, ssm_vector=None, combine_t
         h['mhc_carried_mix']=True
     if expert_decoded_panels:
         h['expert_decoded_panels']=True
+    if nohbm_expert_activation_multicast and (no_hbm is None or case!='matmul'
+            or not expert_decoded_panels or expert_mx_profile is not None):
+        raise ValueError('expert activation multicast requires no HBM and the decoded BF16 panel path')
+    if nohbm_expert_a_prefetch and (no_hbm is None or case!='matmul' or expert_mx_profile is not None):
+        raise ValueError('expert activation panel prefetch requires the no-HBM BF16 panel path')
     if expert_up_panel_cache:
         h['expert_up_panel_cache']=True
     if expert_prefetch_panel_weights:
@@ -175,6 +220,10 @@ def run(reference, case, output, capture_card0=False, ssm_vector=None, combine_t
         if case!='matmul' or expert_mx_profile is not None:
             raise ValueError('M16 tail experiment requires the BF16 panel path')
         h['expert_bf16_m16_tail'] = True
+    if nohbm_expert_down_m16_tail:
+        if no_hbm is None or case!='matmul' or expert_mx_profile is not None:
+            raise ValueError('M16 down tail requires the no-HBM BF16 panel path')
+        h['nohbm_expert_down_m16_tail'] = True
     if expert_balanced_columns:
         if case != 'matmul':
             raise ValueError('balanced routed expert columns require panel matmul')
@@ -260,6 +309,10 @@ def run(reference, case, output, capture_card0=False, ssm_vector=None, combine_t
         if not (moe_adaptive_dispatch_path or moe_adaptive_return_path) or moe_return_pair_ports:
             raise ValueError('independent server ports require adaptive routing and supersede local pair selection')
         h['moe_independent_server_ports'] = True
+    if moe_balance_server_ports:
+        if not moe_independent_server_ports:
+            raise ValueError('server port load balancing requires independent TX/RX port selection')
+        h['moe_balance_server_ports'] = True
     if moe_replica_owner_server:
         h['moe_replica_owner_server'] = True
     if hbm_pipeline_first_access:
@@ -442,6 +495,10 @@ def run(reference, case, output, capture_card0=False, ssm_vector=None, combine_t
         if not moe_return_ready_wave_priority:
             raise ValueError('first-wave focus requires ready-wave return priority')
         h['moe_return_focus_wave'] = True
+    if moe_return_single_wave_packets:
+        if not (moe_stream_return_tiles and moe_return_ready_wave_priority):
+            raise ValueError('single-wave packets require streamed returns and ready-wave priority')
+        h['moe_return_single_wave_packets'] = True
     if index_prefix_before_returns:
         if not (attention_moe_overlap and decode_layer_wave_handoff and index_prefetch_immutable
                 and moe_shared_wave_overlap):
@@ -544,7 +601,284 @@ def run(reference, case, output, capture_card0=False, ssm_vector=None, combine_t
         h['expert_mx_ops'] = expert_mx_ops
         h['expert_mx_profile'] = dict(mx,sha256=hashlib.sha256(mx_bytes).hexdigest())
     model = json.loads((ROOT/'configs/comparison/model.json').read_text())
+    if nohbm_expert_inbox and (no_hbm is None or not moe_receiver_append or moe_dispatch_pair_store_hbm):
+        raise ValueError('local expert inbox requires no HBM and individual receiver append commits')
+    if nohbm_shared_input and (no_hbm is None or not moe_shared_wave_overlap):
+        raise ValueError('local shared input buffer requires no HBM and independent shared waves')
+    if nohbm_die_selected_kv and no_hbm is None:
+        raise ValueError('die-local selected KV staging requires no HBM')
+    if nohbm_stripe_kv_history and no_hbm is None:
+        raise ValueError('striped KV history requires no HBM')
+    if nohbm_balance_kv_history_banks and not nohbm_stripe_kv_history:
+        raise ValueError('balanced KV bank order requires the four-die striped history')
+    if nohbm_kv_fill_fanout and (no_hbm is None or not nohbm_die_selected_kv):
+        raise ValueError('first-fill fanout requires no HBM and die-local selected KV')
+    if nohbm_replicate_l2_kv and (no_hbm is None or not nohbm_die_selected_kv or nohbm_kv_fill_fanout
+                                 or nohbm_expanded_kv_waves and not nohbm_compact_expanded_kv):
+        raise ValueError('L2 replicas require die-local gathers and compact placement of any expanded KV waves')
+    if nohbm_engram_projection_sram and (no_hbm is None or not engram_wave_handoff):
+        raise ValueError('dedicated Engram projection SRAM requires no HBM and Engram waves')
+    if nohbm_engram_coalesced_input and not nohbm_engram_projection_sram:
+        raise ValueError('coalesced Engram input requires dedicated projection SRAM')
+    if nohbm_engram_source_multicast and not nohbm_engram_coalesced_input:
+        raise ValueError('per-source Engram multicast requires coalesced input')
+    if nohbm_engram_segmented_multicast and (not nohbm_engram_coalesced_input or nohbm_engram_source_multicast):
+        raise ValueError('segmented Engram multicast requires coalesced input without per-source whole trees')
+    if nohbm_engram_input_slots != 1 and (not nohbm_engram_coalesced_input
+                                         or not 2 <= nohbm_engram_input_slots <= 8):
+        raise ValueError('multiple Engram input slots require coalesced input and at most eight slots')
+    if nohbm_expanded_kv_waves and (no_hbm is None or not nohbm_die_selected_kv or
+                                  not attention_stream_kv_queries or not 1 <= nohbm_expanded_kv_waves <= 8):
+        raise ValueError('expanded KV needs no HBM, die-local packed KV, and one to eight resident waves')
+    if nohbm_compact_expanded_kv and not nohbm_expanded_kv_waves:
+        raise ValueError('compact placement requires resident expanded KV waves')
+    if nohbm_kv_reuse_engram_sram and (no_hbm is None or full_step or num_layers!=5
+            or not (nohbm_compact_expanded_kv and nohbm_l2_query_pipeline and nohbm_engram_projection_sram)
+            or nohbm_expanded_kv_waves!=8):
+        raise ValueError('Engram SRAM reuse requires eight expanded KV waves in the no-HBM front-five run')
+    if nohbm_expanded_kv_wave_ids and (not nohbm_compact_expanded_kv
+            or len(set(nohbm_expanded_kv_wave_ids)) != nohbm_expanded_kv_waves
+            or len(nohbm_expanded_kv_wave_ids) != nohbm_expanded_kv_waves
+            or not set(nohbm_expanded_kv_wave_ids) <= set(range(8))):
+        raise ValueError('expanded KV requires a distinct valid query wave ID for each compact slot')
+    if nohbm_early_selected_kv and (no_hbm is None or not (nohbm_die_swa and nohbm_die_selected_kv)
+                                    or nohbm_expanded_kv_waves and not nohbm_compact_expanded_kv):
+        raise ValueError('early selected-KV unpack needs the packed die-local cache and SWA banks')
+    if nohbm_read_retained_kv_in_place and not nohbm_early_selected_kv:
+        raise ValueError('in-place retained KV reads require early selected-KV unpack')
+    if nohbm_reused_kv_query_pipeline and (not nohbm_early_selected_kv or full_step or num_layers not in (4,5)):
+        raise ValueError('query-wise KV reuse requires the no-HBM early selected KV path and layers 3–4')
+    if nohbm_engram_project_before_returns and (no_hbm is None or full_step or num_layers<2
+            or not (engram_prefetch and engram_wave_handoff and nohbm_engram_projection_sram)
+            or engram_lookup_before_returns or engram_lookup_before_dispatch):
+        raise ValueError('early Engram projection requires dedicated SRAM and the target-wave handoff')
+    if nohbm_l2_body_replicas_only and (not nohbm_replicate_l2_kv or full_step or num_layers>5):
+        raise ValueError('replica-only L2 body storage requires four die replicas and a front-five run')
+    if nohbm_l2_query_pipeline and (no_hbm is None or full_step or not 3<=num_layers<=5
+            or not (nohbm_replicate_l2_kv and nohbm_die_selected_kv and nohbm_die_swa
+                    and attention_stream_kv_queries and index_full_scan_two_banks)):
+        raise ValueError('L2 query pipeline requires the no-HBM replicated KV and banked per-query attention path')
+    if nohbm_l2_direct_owner_gather and not (nohbm_l2_query_pipeline and nohbm_compact_expanded_kv):
+        raise ValueError('L2 direct owner gather requires the per-query pipeline and compact expanded KV')
+    if nohbm_l2_retained_in_place and not (nohbm_l2_query_pipeline and nohbm_compact_expanded_kv):
+        raise ValueError('in-place L2 retained KV reads require compact per-query KV')
+    if nohbm_l2_share_expansion and (not (nohbm_l2_query_pipeline and nohbm_compact_expanded_kv
+            and nohbm_expanded_kv_waves) or nohbm_l2_direct_owner_gather):
+        raise ValueError('L2 shared expansion requires compact per-query KV and chooses its own packed owner')
+    if nohbm_l2_share_expansion_rows not in (16,32,64,128,256,512) or (
+            nohbm_l2_share_expansion_rows!=512 and not nohbm_l2_share_expansion):
+        raise ValueError('L2 shared expansion chunks require a supported row count with shared expansion')
+    if nohbm_weight_staging_bytes is not None and (no_hbm is None or not 0<=nohbm_weight_staging_bytes<=2_000_000):
+        raise ValueError('relocated weight staging requires no HBM and a budget between 0 and 2000000 bytes')
+    if nohbm_per_core_weight_staging and no_hbm is None:
+        raise ValueError('per-core dense weight staging is a no-HBM placement policy')
+    if nohbm_l2_cold_prefix_rows and (not nohbm_l2_body_replicas_only or num_layers<3
+            or not 0 < nohbm_l2_cold_prefix_rows <= 63_488 or nohbm_l2_cold_prefix_rows%16
+            or nohbm_l2_restore_layer not in (0,1,2)):
+        raise ValueError('L2 cold prefix restore needs replica-only history and aligned immutable rows within L0–L2')
+    if nohbm_archive_inactive_kv and (no_hbm is None or full_step or num_layers!=5):
+        raise ValueError('inactive KV archive placement requires the no-HBM five-layer window')
+    if nohbm_direct_dispatch_window_rows and (no_hbm is None or not (
+            moe_server_relay_dispatch and moe_relay_duplicate_rows and moe_receiver_append)):
+        raise ValueError('direct dispatch windows require no HBM, duplicate-only relay and receiver append')
+    if nohbm_return_inbox and (no_hbm is None or not (moe_stream_return_tiles and moe_stripe_endpoints
+            and moe_peer_return and decode_layer_wave_handoff) or any((moe_coalesce_ready_returns,
+            moe_return_dual_aux,moe_return_two_sram_senders,moe_return_pair_hbm))):
+        raise ValueError('peer return inbox requires streamed unmerged returns on the four primary receivers')
+    if nohbm_return_mxfp8 and (no_hbm is None or not moe_peer_return or any((
+            moe_coalesce_ready_returns, moe_return_pair_hbm, moe_return_two_sram_senders, moe_return_head_gate))):
+        raise ValueError('MXFP8 return requires the no-HBM single-sender return path')
+    if nohbm_return_mxfp8_shards and not (nohbm_return_mxfp8 and moe_return_source_sram):
+        raise ValueError('MXFP8 shard packing requires retained SRAM expert output and MXFP8 return')
+    if nohbm_return_unpack_on_bank and not (nohbm_return_mxfp8 and nohbm_return_inbox):
+        raise ValueError('bank-side return unpack requires MXFP8 and the on-card return inbox')
+    if nohbm_return_inbox_early and not nohbm_return_inbox:
+        raise ValueError('early return gather requires the no-HBM return inbox')
+    if nohbm_index_mx_tail and (no_hbm is None or not (index_mx_prefix and index_early_prefix_score)):
+        raise ValueError('MX index tail requires the no-HBM mixed prefix/private index pipeline')
+    if nohbm_index_query_multicast and (no_hbm is None or not (
+            index_mx_prefix and index_early_prefix_score)):
+        raise ValueError('index query multicast requires the no-HBM MX prefix score pipeline')
+    if nohbm_index_early_exchange and (no_hbm is None or not (
+            index_early_prefix_score and index_implicit_positions and index_hierarchical_topk
+            and (nohbm_direct_index or nohbm_direct_attention_reductions))):
+        raise ValueError('early score exchange requires no HBM, split scoring and direct implicit index reads')
+    if nohbm_index_incremental_topk and not nohbm_index_early_exchange:
+        raise ValueError('incremental index Top-K requires early score exchange')
+    if nohbm_direct_attention_reductions and (no_hbm is None or
+            not attention_owner_projection or not index_hierarchical_topk):
+        raise ValueError('direct attention reductions require no HBM, owner projection and hierarchical top-K')
+    if nohbm_coalesced_output and (no_hbm is None or not attention_owner_projection):
+        raise ValueError('coalesced output exchange requires no HBM and owner projection')
+    if nohbm_die_output_reduce and not nohbm_coalesced_output:
+        raise ValueError('die output reduction requires the coalesced owner output exchange')
+    if nohbm_wo_b_l2_die_k and (no_hbm is None or num_layers<3 or full_step or not (
+            attention_wo_b_split_k and attention_owner_projection and nohbm_coalesced_output)
+            or nohbm_die_output_reduce or 2 in nohbm_wo_b_column_shards):
+        raise ValueError('L2 die-local K requires the coalesced owner exchange and exclusive L2 projection placement')
+    if nohbm_wo_b_column_shards and (no_hbm is None or not (
+            attention_wo_b_split_k and attention_owner_projection and nohbm_coalesced_output)
+            or nohbm_die_output_reduce or any(layer not in range(num_layers) for layer in nohbm_wo_b_column_shards)):
+        raise ValueError('column-sharded projection requires no HBM, coalesced residual-owner output '
+                         'and layers within the active window')
+    if ((nohbm_qa_multicast and no_hbm is None)
+            or (nohbm_qa_distributed and not nohbm_qa_multicast)):
+        raise ValueError('direct Q_a delivery requires no HBM; distributed producers require multicast')
+    if nohbm_direct_index and (no_hbm is None or not index_hierarchical_topk):
+        raise ValueError('direct index exchange requires no HBM and hierarchical top-K')
+    if nohbm_index_return_disjoint and (no_hbm is None or not index_full_scan_two_banks
+                                        or not moe_return_source_sram or not decode_layer_wave_handoff):
+        raise ValueError('disjoint index return requires no HBM, two index banks, retained output and wave handoff')
+    if nohbm_rightsize_workspace and no_hbm is None:
+        raise ValueError('batch-sized workspace is a no-HBM placement policy')
+    if nohbm_prefetch_shared_combine and (no_hbm is None or not (
+            decode_layer_wave_handoff and h.get('combine_tile_rows')) or moe_shared_ready_combine):
+        raise ValueError('shared combine prefetch requires the no-HBM layer handoff and one shared copy')
+    if nohbm_die_swa and (no_hbm is None or not swa_verify_reuse):
+        raise ValueError('die-local SWA requires no HBM and four-position verification reuse')
+    if nohbm_engram_row_trace is not None and no_hbm is None:
+        raise ValueError('Engram row addresses describe the no-HBM SSD path')
+    if nohbm_engram_hot_rows is not None and nohbm_engram_row_trace is None:
+        raise ValueError('Engram hot rows require a no-HBM row trace')
+    if no_hbm is not None:
+        from fixed_ep64.nohbm import (CARD_SRAM, CARD_SRAM_RATE, CORE_COUNT, H2D, MXFP8_HIDDEN_ROW,
+                                     NoHBMWorkload, engram_hot_rows, engram_page_counts)
+        if (full_step or not attention_moe_overlap or
+                not (engram_wave_handoff and swa_prefetch_history and index_prefetch_immutable)):
+            raise ValueError('no-HBM mode requires the fixed target front-five wave pipeline')
+        ssd_model = json.loads(no_hbm.read_text())
+        required = ('read_iops', 'queue_depth', 'read_latency_us', 'read_Bps', 'gather_Bps')
+        if any(type(ssd_model.get(key)) is not int or ssd_model[key] <= 0 for key in required):
+            raise ValueError('SSD profile requires positive integer IOPS, queue depth, latency and rates')
+        h.update(no_hbm=True, hbm_bytes_per_card=0, sram_bytes_per_core=CARD_SRAM // CORE_COUNT,
+                 sram_Bps_per_core=CARD_SRAM_RATE // CORE_COUNT, sram_Bps_per_card=CARD_SRAM_RATE,
+                 h2d_Bps_per_card=H2D, ssd_model=ssd_model, hbm_pipeline_first_access=False,
+                 attention_selected_kv_cache=False, moe_router_bank_tail=False)
+        if nohbm_expert_inbox:
+            h['nohbm_expert_inbox'] = True
+        if nohbm_shared_input:
+            h['nohbm_shared_input'] = True
+        if nohbm_prefetch_shared_combine:
+            h['nohbm_prefetch_shared_combine'] = True
+        if nohbm_die_selected_kv:
+            h['nohbm_die_selected_kv'] = True
+        if nohbm_stripe_kv_history:
+            h['nohbm_stripe_kv_history'] = True
+        if nohbm_balance_kv_history_banks:
+            h['nohbm_balance_kv_history_banks'] = True
+        if nohbm_kv_fill_fanout:
+            h['nohbm_kv_fill_fanout'] = True
+        if nohbm_replicate_l2_kv:
+            h['nohbm_replicate_l2_kv'] = True
+        if nohbm_l2_query_pipeline:
+            h['nohbm_l2_query_pipeline'] = True
+        if nohbm_l2_direct_owner_gather:
+            h['nohbm_l2_direct_owner_gather'] = True
+        if nohbm_l2_retained_in_place:
+            h['nohbm_l2_retained_in_place'] = True
+        if nohbm_l2_share_expansion:
+            h['nohbm_l2_share_expansion'] = True
+            h['nohbm_l2_share_expansion_rows'] = nohbm_l2_share_expansion_rows
+        if nohbm_weight_staging_bytes is not None:
+            h['nohbm_weight_staging_bytes'] = nohbm_weight_staging_bytes
+        if nohbm_per_core_weight_staging:
+            h['nohbm_per_core_weight_staging'] = True
+        if nohbm_l2_body_replicas_only:
+            h['nohbm_l2_body_replicas_only'] = True
+        if nohbm_l2_cold_prefix_rows:
+            h['nohbm_l2_cold_prefix_rows'] = nohbm_l2_cold_prefix_rows
+            h['nohbm_l2_restore_layer'] = nohbm_l2_restore_layer
+        if nohbm_expert_activation_multicast:
+            h['nohbm_expert_activation_multicast'] = True
+        if nohbm_expert_a_prefetch:
+            h['nohbm_expert_a_prefetch'] = True
+        if nohbm_archive_inactive_kv:
+            h['nohbm_archive_inactive_kv'] = True
+        if nohbm_engram_projection_sram:
+            h['nohbm_engram_projection_sram'] = True
+        if nohbm_engram_project_before_returns:
+            h['nohbm_engram_project_before_returns'] = True
+        if nohbm_engram_coalesced_input:
+            h['nohbm_engram_coalesced_input'] = True
+        if nohbm_engram_input_slots > 1:
+            h['nohbm_engram_input_slots'] = nohbm_engram_input_slots
+        if nohbm_engram_source_multicast:
+            h['nohbm_engram_source_multicast'] = True
+        if nohbm_engram_segmented_multicast:
+            h['nohbm_engram_segmented_multicast'] = True
+        if nohbm_expanded_kv_waves:
+            h['nohbm_expanded_kv_waves'] = nohbm_expanded_kv_waves
+        if nohbm_expanded_kv_wave_ids:
+            h['nohbm_expanded_kv_wave_ids'] = sorted(nohbm_expanded_kv_wave_ids)
+        if nohbm_compact_expanded_kv:
+            h['nohbm_compact_expanded_kv'] = True
+        if nohbm_kv_reuse_engram_sram:
+            h['nohbm_kv_reuse_engram_sram'] = True
+        if nohbm_early_selected_kv:
+            h['nohbm_early_selected_kv'] = True
+        if nohbm_reused_kv_query_pipeline:
+            h['nohbm_reused_kv_query_pipeline'] = True
+        if nohbm_read_retained_kv_in_place:
+            h['nohbm_read_retained_kv_in_place'] = True
+        if nohbm_return_inbox:
+            h['nohbm_return_inbox'] = True
+        if nohbm_return_inbox_early:
+            h['nohbm_return_inbox_early'] = True
+        if nohbm_return_mxfp8:
+            h['nohbm_return_mxfp8'] = True
+        if nohbm_return_mxfp8_shards:
+            h['nohbm_return_mxfp8_shards'] = True
+        if nohbm_return_unpack_on_bank:
+            h['nohbm_return_unpack_on_bank'] = True
+        if nohbm_direct_dispatch_window_rows:
+            h['nohbm_direct_dispatch_window_rows'] = nohbm_direct_dispatch_window_rows
+        if nohbm_direct_attention_reductions:
+            h['nohbm_direct_attention_reductions'] = True
+        if nohbm_coalesced_output:
+            h['nohbm_coalesced_output'] = True
+        if nohbm_wo_b_l2_die_k:
+            h['nohbm_wo_b_l2_die_k'] = True
+        if nohbm_die_output_reduce:
+            h['nohbm_die_output_reduce'] = True
+        if nohbm_wo_b_column_shards:
+            h['nohbm_wo_b_column_shards'] = sorted(set(nohbm_wo_b_column_shards))
+        if nohbm_qa_multicast:
+            h['nohbm_qa_multicast'] = True
+        if nohbm_qa_distributed:
+            h['nohbm_qa_distributed'] = True
+        if nohbm_direct_index:
+            h['nohbm_direct_index'] = True
+        if nohbm_index_mx_tail:
+            h['nohbm_index_mx_tail'] = True
+        if nohbm_index_early_exchange:
+            h['nohbm_index_early_exchange'] = True
+        if nohbm_index_incremental_topk:
+            h['nohbm_index_incremental_topk'] = True
+        if nohbm_index_query_multicast:
+            h['nohbm_index_query_multicast'] = True
+        if nohbm_index_return_disjoint:
+            h['nohbm_index_return_disjoint'] = True
+        if nohbm_rightsize_workspace:
+            h['nohbm_rightsize_workspace'] = True
+        if nohbm_die_swa:
+            h['nohbm_die_swa'] = True
+        if nohbm_engram_row_trace is not None:
+            trace_bytes = nohbm_engram_row_trace.read_bytes()
+            trace = json.loads(trace_bytes)
+            engram_pages = engram_page_counts(trace,h['cards'],256)
+            h['engram_row_trace'] = dict(kind=trace['kind'],provenance=trace['provenance'],
+                                         sha256=hashlib.sha256(trace_bytes).hexdigest())
+        if nohbm_engram_hot_rows is not None:
+            hot_bytes = nohbm_engram_hot_rows.read_bytes()
+            hot_manifest = json.loads(hot_bytes)
+            hot_rows = engram_hot_rows(hot_manifest)
+            h['engram_hot_rows'] = dict(kind=hot_manifest['kind'],provenance=hot_manifest['provenance'],
+                                        sha256=hashlib.sha256(hot_bytes).hexdigest(),count=len(hot_rows))
     output.mkdir(parents=True,exist_ok=False)
+    if nohbm_engram_row_trace is not None:
+        (output/'engram_row_trace.json').write_bytes(trace_bytes)
+    if nohbm_engram_hot_rows is not None:
+        (output/'engram_hot_rows.json').write_bytes(hot_bytes)
     if ssm_vector is not None:
         (output/'vector_probe.json').write_bytes(probe_bytes)
     if ssm_native_e8m0 is not None:
@@ -558,7 +892,16 @@ def run(reference, case, output, capture_card0=False, ssm_vector=None, combine_t
     workload = PeerReturnWorkload if moe_peer_return else DirectHBMWorkload
     if attention_moe_overlap:
         workload = AttentionMoEOverlapWorkload
+    if no_hbm is not None:
+        workload = NoHBMWorkload
     w = workload(h,model,4096,capture_card0,'gap_backfill','expert_streaming')
+    if no_hbm is not None:
+        h.update(hbm_Bps_per_card=0, hbm_first_ticks=0, hbm_connection_model='absent')
+        if nohbm_engram_row_trace is not None:
+            w.engram_pages = engram_pages
+        if nohbm_engram_hot_rows is not None:
+            w.engram_trace = trace['row_offsets_by_card']
+            w.engram_hot_rows = hot_rows
     if index_prefix_before_returns:
         w.index_prefix_prefetch_last_layer = 39 if full_step else num_layers-1
     s = w.s
@@ -577,6 +920,12 @@ def run(reference, case, output, capture_card0=False, ssm_vector=None, combine_t
             capture.start_layer(layer)
         s.advance_frontier(w.decode_layer_frontier(deps,layer))
         s.context['layer_id'] = layer
+        if layer == 0 and no_hbm is not None:
+            for c,d in enumerate(deps):
+                w.issue_engram(c,d,256)
+        if nohbm_l2_cold_prefix_rows and layer==nohbm_l2_restore_layer:
+            for c,d in enumerate(deps):
+                w.issue_l2_prefix_restore(c,d)
         if layer == 0:
             deps = [w.stage(c,'target.embedding',[d],256*5120*2,256*5120*2,cores=AUX)
                     for c,d in enumerate(deps)]
@@ -616,6 +965,9 @@ def run(reference, case, output, capture_card0=False, ssm_vector=None, combine_t
         result['swa_reuse'] = dict(w.swa_reuse_stats)
     if w.selected_kv_cache:
         result['selected_kv_cache_stats'] = dict(w.selected_kv_cache.stats)
+        if nohbm_kv_reuse_engram_sram:
+            result['engram_kv_release_ticks'] = {
+                card:done.end for card,done in w.selected_kv_cache.engram_release.items()}
     if expert_mx_profile is not None:
         result['matrix_resource_busy_ticks'] = {
             unit:sum(st['busy_ticks'] for key,st in s.stats.items() if key.endswith('/'+unit))
@@ -635,6 +987,30 @@ def run(reference, case, output, capture_card0=False, ssm_vector=None, combine_t
         result['resource_utilization'] = resource_utilization(s, result['model_ticks'])
     if s.tree_plan_cache is not None:
         result['host_tree_plan_cache'] = s.tree_plan_cache.cache_info()._asdict()
+    if no_hbm is not None:
+        assert not any('/HBM/' in resource for resource in s.stats)
+        assert not any('/MEM' in resource for resource in s.stats)
+        if nohbm_expert_inbox:
+            inbox = w.direct_hbm.expert_inbox_written
+            for layer in range(num_layers):
+                totals = w.route_totals[layer+3]
+                assert all(inbox[1, layer, card, slot] == int(totals[card, slot])*MXFP8_HIDDEN_ROW
+                           for card in range(64) for slot in range(7))
+        result.pop('hbm')
+        result['scope'] = '64 cards, B64 per owner, target L0–L4, resident history, cold Engram'
+        result['no_hbm'] = dict(sram_backing=dict(w.direct_hbm.stats),
+                                kv=dict(w.kv_stats), host_requests=w.direct_hbm.request_log)
+        if nohbm_engram_hot_rows is not None:
+            result['scope'] = '64 cards, B64 per owner, target L0–L4, resident history and manifest-pinned Engram rows'
+            result['no_hbm']['engram_hot_waves'] = w.engram_hot_waves
+        if nohbm_return_inbox:
+            inbox = w.direct_hbm.return_inbox
+            assert not inbox.row_ready
+            assert not inbox.owners
+            assert inbox.stats['gathered_peer_rows'] == inbox.stats['received_rows'] == w.moe_peer_return_stats['peer_rows']
+            assert inbox.stats['gathered_local_rows'] == w.moe_peer_return_stats['local_rows']
+            result['no_hbm']['return_inbox'] = dict(inbox.stats)
+        (output/'sram_placement.json').write_text(json.dumps(w.allocations, separators=(',', ':'))+'\n')
     summary = json.dumps(result,indent=2)+'\n'
     (output/'summary.json').write_text(summary)
     if capture_card0:
@@ -738,7 +1114,10 @@ class Card0Capture:
             return
         start,end,ready = e['start_tick'],e['end_tick'],e['ready_tick']
         assert 0<=ready<=start<end
-        op = self.ops.setdefault(e['op_name'],len(self.ops))
+        name = e['op_name']
+        if e.get('selected_kv_engram_alias'):
+            name += '.engram_alias'
+        op = self.ops.setdefault(name,len(self.ops))
         def write(resource,stop,event_id,nbytes,flops):
             track = self.paths.setdefault(resource,len(self.paths))
             row = (track,start,stop,ready,op,event_id,nbytes,flops,e['dependency_ids'])
@@ -847,6 +1226,8 @@ if __name__=='__main__':
                         help='Select independent TX/RX indices on the same physical fabric router')
     parser.add_argument('--moe-return-early-wave-priority',action='store_true',
                         help='Prioritize return packets for the first two token waves within 4 us')
+    parser.add_argument('--moe-return-single-wave-packets',action='store_true',
+                        help='Keep each expert return packet within one requester token wave')
     parser.add_argument('--attention-selected-kv-cache',action='store_true',
                         help='Keep selected compressed KV widened in the SRAM of its query lanes')
     parser.add_argument('--expert-mx-profile',type=Path)
@@ -882,6 +1263,8 @@ if __name__=='__main__':
                         help='Bounded wait for pairs of full later M32 tiles to share a weight stream')
     parser.add_argument('--expert-bf16-m16-tail',action='store_true',
                         help='Use a short BF16 gate/up tail with explicit FP32 partial sums')
+    parser.add_argument('--nohbm-expert-down-m16-tail',action='store_true',
+                        help='Use a short BF16 routed down projection with explicit FP32 partial sums')
     parser.add_argument('--moe-server-fabric-multicast',action='store_true',
                         help='Sensitivity: replicate duplicate dispatch rows at the destination switch port')
     parser.add_argument('--moe-coalesce-ready-returns',action='store_true',
@@ -945,6 +1328,123 @@ if __name__=='__main__':
     parser.add_argument('--layers',type=int,choices=(1,2,3,5),default=5)
     parser.add_argument('--full-step',action='store_true',
                         help='Run three draft layers, 40 target layers, and final sampling')
+    parser.add_argument('--no-hbm',type=Path,help='Use the no-HBM front-five pipeline and this SSD JSON profile')
+    parser.add_argument('--nohbm-engram-row-trace',type=Path,
+                        help='Read per-card physical Engram row offsets for distinct-page accounting')
+    parser.add_argument('--nohbm-engram-hot-rows',type=Path,
+                        help='Pin the same external manifest of packed Engram rows in each card’s SRAM')
+    parser.add_argument('--nohbm-expert-activation-multicast', action='store_true',
+                        help='Multicast each routed expert SwiGLU column shard to the down projection cores')
+    parser.add_argument('--nohbm-expert-inbox', action='store_true',
+                        help='Retain routed MXFP8 rows on the receiving expert die and multicast each tile')
+    parser.add_argument('--nohbm-shared-input', action='store_true',
+                        help='Gather each BF16 wave into the shared expert die and multicast its four column shards')
+    parser.add_argument('--nohbm-prefetch-shared-combine',action='store_true',
+                        help='Reserve the shared expert result transfer before routed dispatch')
+    parser.add_argument('--nohbm-per-core-weight-staging',action='store_true',
+                        help='Size each relocated-weight input slot from that core’s dense placement')
+    parser.add_argument('--nohbm-kv-reuse-engram-sram',action='store_true',
+                        help='Reuse released L1 Engram projection SRAM for the first expanded KV wave')
+    parser.add_argument('--moe-balance-server-ports', action='store_true',
+                        help='Among equally early cross-server circuits use the least loaded shared ports')
+    parser.add_argument('--nohbm-die-selected-kv', action='store_true',
+                        help='Retain one packed copy of every selected L2 KV tile on each die for L3 and L4')
+    parser.add_argument('--nohbm-stripe-kv-history', action='store_true',
+                        help='Place four authoritative KV history stripes on every die')
+    parser.add_argument('--nohbm-balance-kv-history-banks', action='store_true',
+                        help='Permute the logical stripes over the existing sixteen banks to balance first-fill links')
+    parser.add_argument('--nohbm-kv-fill-fanout', action='store_true',
+                        help='Multicast selected KV to attention inputs and retained copies in the same operation')
+    parser.add_argument('--nohbm-replicate-l2-kv', action='store_true',
+                        help='Replicate the L2 compressed history body in each die and explicitly gather selected rows locally')
+    parser.add_argument('--nohbm-engram-projection-sram', action='store_true',
+                        help='Use a separate SRAM region for Engram projection waves')
+    parser.add_argument('--nohbm-engram-coalesced-input', action='store_true',
+                        help='Multicast each widened Engram wave to all projection cores in one exchange')
+    parser.add_argument('--nohbm-engram-input-slots', type=int, default=1,
+                        help='Use multiple widened activation slots to overlap Engram input and projection')
+    parser.add_argument('--nohbm-engram-project-before-returns',action='store_true',
+                        help='Reserve L1 Engram projection on its dedicated SRAM before scheduling L0 returns')
+    parser.add_argument('--nohbm-engram-source-multicast',action='store_true',
+                        help='Reserve each Engram source shard multicast independently')
+    parser.add_argument('--nohbm-engram-segmented-multicast',action='store_true',
+                        help='Send four segments per Engram source shard using shifted link reservations')
+    parser.add_argument('--nohbm-expanded-kv-waves', type=int, default=0,
+                        help='Retain BF16 selected KV through L3–L4 for this many L2 waves')
+    parser.add_argument('--nohbm-expanded-kv-wave-ids', type=int, nargs='+', default=(),
+                        help='Retain these zero-based query wave IDs in expanded KV SRAM')
+    parser.add_argument('--nohbm-compact-expanded-kv', action='store_true',
+                        help='Send expanded-cache fills directly to the head groups and retain only the other waves in packed SRAM')
+    parser.add_argument('--nohbm-early-selected-kv', action='store_true',
+                        help='Read and unpack retained L2 selections once the L3/L4 attention bank is free')
+    parser.add_argument('--nohbm-reused-kv-query-pipeline',action='store_true',
+                        help='Fetch, unpack and consume each retained KV query separately in L3/L4')
+    parser.add_argument('--nohbm-l2-query-pipeline',action='store_true',
+                        help='Gather each L2 selected-KV query separately within the wave')
+    parser.add_argument('--nohbm-l2-direct-owner-gather',action='store_true',
+                        help='Gather non-retained packed KV into the head group holding the L2 history')
+    parser.add_argument('--nohbm-l2-retained-in-place',action='store_true',
+                        help='Read the local L2 packed KV selection in place while copying to its sibling group')
+    parser.add_argument('--nohbm-l2-share-expansion',action='store_true',
+                        help='Decode the L2 selected KV once per die for each expanded-cache query')
+    parser.add_argument('--nohbm-l2-share-expansion-rows',type=int,default=512,choices=(16,32,64,128,256,512),
+                        help='Decoded rows per transfer from one L2 head group to its sibling')
+    parser.add_argument('--nohbm-expert-a-prefetch',action='store_true',
+                        help='Double-buffer BF16 activation panels for single-tile routed expert GEMMs')
+    parser.add_argument('--nohbm-weight-staging-bytes',type=int,
+                        help='Per-core reserved bytes for any relocated dense weight shard')
+    parser.add_argument('--nohbm-return-inbox', action='store_true',
+                        help='Keep returned BF16 rows on the receiving AUX until their token group is ready')
+    parser.add_argument('--nohbm-return-inbox-early', action='store_true',
+                        help='Gather ready return rows in bounded batches before the token group is complete')
+    parser.add_argument('--nohbm-return-mxfp8', action='store_true',
+                        help='Sensitivity: encode cross-server return rows as MXFP8 and restore BF16 before combine')
+    parser.add_argument('--nohbm-return-mxfp8-shards', action='store_true',
+                        help='Pack retained expert column shards on their producing cores before gathering')
+    parser.add_argument('--nohbm-return-unpack-on-bank', action='store_true',
+                        help='Forward compressed RX data to the final return bank and unpack there')
+    parser.add_argument('--nohbm-direct-dispatch-window-rows', type=int, default=0,
+                        help='Split direct cross-server dispatch at this multiple of 32 producer rows')
+    parser.add_argument('--nohbm-direct-attention-reductions', action='store_true',
+                        help='Send index candidates and FP32 projection partials directly to their reducers')
+    parser.add_argument('--nohbm-coalesced-output', action='store_true',
+                        help='Route all eight output projection partials together to the residual owners')
+    parser.add_argument('--nohbm-die-output-reduce', action='store_true',
+                        help='Add the two FP32 partials within each die before the coalesced output exchange')
+    parser.add_argument('--nohbm-wo-b-column-shards', type=int, nargs='+', default=(),
+                        help='Use full-K output columns and die-local residual delivery in the given layers')
+    parser.add_argument('--nohbm-wo-b-l2-die-k',action='store_true',
+                        help='Use four L2 output-projection K slices with two input groups per die')
+    parser.add_argument('--nohbm-qa-multicast', action='store_true',
+                        help='Send the first query projection shards directly to their consumer cores')
+    parser.add_argument('--nohbm-qa-distributed', action='store_true',
+                        help='Spread the twenty first-query projection shards across the four dies')
+    parser.add_argument('--nohbm-direct-index', action='store_true',
+                        help='Send index candidates directly to the reducers on each scanning die')
+    parser.add_argument('--nohbm-index-mx-tail', action='store_true',
+                        help='Widen the mixed index tail keys to MXFP8 and reuse the resident MX query')
+    parser.add_argument('--nohbm-index-early-exchange', action='store_true',
+                        help='Send immutable index scores to the die reducer before the private tile is ready')
+    parser.add_argument('--nohbm-index-incremental-topk', action='store_true',
+                        help='Select a die-local prefix Top-K before merging in the remaining scores')
+    parser.add_argument('--nohbm-index-query-multicast', action='store_true',
+                        help='Deliver compact index query shards directly from their producers to all scanners')
+    parser.add_argument('--nohbm-read-retained-kv-in-place', action='store_true',
+                        help='Unpack the L2 selection at its original address on the retaining L3/L4 cores')
+    parser.add_argument('--nohbm-l2-body-replicas-only', action='store_true',
+                        help='Store L2 keys in striped history and L2 body rows only in the four die replicas')
+    parser.add_argument('--nohbm-l2-cold-prefix-rows', type=int, default=0,
+                        help='Restore this many L2 immutable prefix body rows from SSD to the four SRAM replicas')
+    parser.add_argument('--nohbm-l2-restore-layer', type=int, choices=(0,1,2), default=0,
+                        help='Issue the cold prefix restore at the entry of this layer')
+    parser.add_argument('--nohbm-archive-inactive-kv', action='store_true',
+                        help='Place history unused by L0–L4 on SSD and reserve SRAM only for active KV sources')
+    parser.add_argument('--nohbm-index-return-disjoint', action='store_true',
+                        help='Start the expert return tail after the actual 2:1 index staging footprint')
+    parser.add_argument('--nohbm-rightsize-workspace', action='store_true',
+                        help='Size the index and expert spool for the actual per-card batch')
+    parser.add_argument('--nohbm-die-swa', action='store_true',
+                        help='Prefill a SWA ring on each die for target layers 0–4')
     parser.add_argument('--ssm-vector',type=Path,help='SSM Vector scale probe summary (Matmul case)')
     parser.add_argument('--ssm-native-e8m0',type=Path,help='SSM packed E8M0 conversion and broadcast-multiply probe')
     args=parser.parse_args()
@@ -985,4 +1485,24 @@ if __name__=='__main__':
         args.engram_lookup_before_dispatch,args.engram_lookup_sram_slots,args.moe_interleave_dispatch_return,
         args.moe_interleave_reserve_dispatch_slots,args.expert_pair_wait_us,args.moe_interleave_ready_experts,
         args.moe_return_focus_wave,args.index_prefix_before_returns,args.index_private_keys_from_append,
-        args.expert_bf16_m16_tail)
+        args.expert_bf16_m16_tail,args.no_hbm,args.nohbm_expert_inbox,args.nohbm_shared_input,
+        args.moe_balance_server_ports,args.nohbm_die_selected_kv,
+        args.nohbm_direct_attention_reductions,args.nohbm_rightsize_workspace,args.nohbm_die_swa,
+        args.nohbm_direct_index,args.nohbm_index_return_disjoint,args.nohbm_stripe_kv_history,
+        args.nohbm_kv_fill_fanout,args.nohbm_engram_projection_sram,args.nohbm_coalesced_output,
+        args.nohbm_expanded_kv_waves,args.nohbm_compact_expanded_kv,args.nohbm_return_inbox,
+        args.nohbm_die_output_reduce,args.nohbm_engram_coalesced_input,args.nohbm_balance_kv_history_banks,
+        args.nohbm_replicate_l2_kv,args.nohbm_early_selected_kv,args.nohbm_engram_row_trace,
+        args.moe_return_single_wave_packets,args.nohbm_engram_hot_rows,args.nohbm_engram_input_slots,
+        args.nohbm_engram_source_multicast,args.nohbm_engram_segmented_multicast,args.nohbm_return_mxfp8,
+        args.nohbm_return_mxfp8_shards,args.nohbm_return_inbox_early,args.nohbm_index_mx_tail,
+        args.nohbm_index_early_exchange,args.nohbm_read_retained_kv_in_place,args.nohbm_l2_body_replicas_only,
+        args.nohbm_return_unpack_on_bank,args.nohbm_archive_inactive_kv,
+        args.nohbm_direct_dispatch_window_rows,args.nohbm_index_query_multicast,args.nohbm_wo_b_column_shards,
+        args.nohbm_qa_multicast,args.nohbm_qa_distributed,args.nohbm_index_incremental_topk,
+        args.nohbm_expanded_kv_wave_ids,args.nohbm_l2_cold_prefix_rows,args.nohbm_l2_restore_layer,
+        args.nohbm_expert_activation_multicast,args.nohbm_l2_query_pipeline,args.nohbm_l2_direct_owner_gather,
+        args.nohbm_l2_share_expansion,args.nohbm_weight_staging_bytes,args.nohbm_reused_kv_query_pipeline,
+        args.nohbm_engram_project_before_returns,args.nohbm_wo_b_l2_die_k,args.nohbm_l2_retained_in_place,
+        args.nohbm_l2_share_expansion_rows,args.nohbm_expert_a_prefetch,args.nohbm_expert_down_m16_tail,
+        args.nohbm_prefetch_shared_combine,args.nohbm_per_core_weight_staging,args.nohbm_kv_reuse_engram_sram)

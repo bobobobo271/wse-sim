@@ -33,9 +33,10 @@ def resources(s):
     for c in range(s.hw['cards']):
         base=f'System/Cards/Card {c}'
         s.resource(base,'System/Cards','card',card_id=c)
-        for name,kind in [('HBM','memory'),('Interdie','fabric')]:
-            s.resource(base+'/'+name,base,kind,card_id=c)
-        s.resource(base+'/HBM/Aggregate port',base+'/HBM','hbm',card_id=c)
+        s.resource(base+'/Interdie',base,'fabric',card_id=c)
+        if not s.hw.get('no_hbm'):
+            s.resource(base+'/HBM',base,'memory',card_id=c)
+            s.resource(base+'/HBM/Aggregate port',base+'/HBM','hbm',card_id=c)
         for d in range(4):
             die=base+f'/Die {d}'
             s.resource(die,base,'die',card_id=c,die_id=d)

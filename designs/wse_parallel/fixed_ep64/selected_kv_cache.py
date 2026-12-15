@@ -20,17 +20,36 @@ class CachedSelection:
 
 
 class SelectedKVCache:
-    def __init__(self, workload):
+    def __init__(self, workload, *, groups=tuple(range(7)), max_waves=None, wave_ids=None):
         w = workload
         per_core = w.memory['per_core']
-        self.groups = tuple(range(7))
+        self.groups = groups
         self.bytes_per_wave = w.attention_layout['max_queries_per_lane']*QUERY_STRIDE
         cores = [core for group in self.groups for core in GROUPS[group]]
-        waves_needed = (w.b*4+31)//32
+        self.engram_wave = 0 if w.h.get('nohbm_kv_reuse_engram_sram') else None
+        self.engram_release = {}
+        if self.engram_wave is not None:
+            projection = w.memory['engram_projection_sram']
+            if self.bytes_per_wave > projection['bytes_per_core']:
+                raise ValueError('Engram SRAM cannot hold one expanded KV wave')
+            self.engram_bases = projection['offsets']
+        total_waves = (w.b*4+31)//32
+        waves_needed = total_waves
+        if max_waves is not None:
+            waves_needed = min(waves_needed,max_waves)
         remaining = min(w.h['sram_bytes_per_core']-align(per_core[core]['total']) for core in cores)
-        self.waves = min(waves_needed,remaining//self.bytes_per_wave)
+        self.waves = min(waves_needed,remaining//self.bytes_per_wave+int(self.engram_wave is not None))
         if not self.waves:
             raise ValueError('selected KV cache needs one complete wave on each selected core')
+        retained = range(self.waves) if wave_ids is None else tuple(wave_ids)
+        if (len(retained) != self.waves or len(set(retained)) != self.waves
+                or not set(retained) <= set(range(total_waves))):
+            raise ValueError('selected KV waves must have distinct valid query offsets')
+        dedicated = [wave for wave in retained if wave!=self.engram_wave]
+        self.wave_slots = {wave:slot for slot,wave in enumerate(dedicated)}
+        if self.engram_wave is not None:
+            assert self.engram_wave in retained
+            self.wave_slots[self.engram_wave] = None
         self.bases = {}
         self.entries = {}
         self.stats = dict(fill_kv_rows=0,hit_kv_rows=0,prefix_copy_bytes=0)
@@ -38,7 +57,7 @@ class SelectedKVCache:
             self.stats.update(die_shared_converted_rows=0,die_shared_payload_bytes=0)
         self.index_sources = tuple(w.m['index_source_layers'])
         self.kv_sources = tuple(w.m['kv_source_layers'])
-        size = self.waves*self.bytes_per_wave
+        size = len(dedicated)*self.bytes_per_wave
         for core in cores:
             row = per_core[core]
             base = align(row['total'])
@@ -50,10 +69,15 @@ class SelectedKVCache:
         w.memory['selected_kv_cache'] = dict(waves=self.waves, bytes_per_core=size,
                                             groups=self.groups, base_by_core=self.bases,
                                             query_stride_bytes=QUERY_STRIDE,prefix_bytes=PREFIX_BYTES)
+        if wave_ids is not None:
+            w.memory['selected_kv_cache']['wave_ids'] = retained
+        if self.engram_wave is not None:
+            w.memory['selected_kv_cache']['engram_wave'] = self.engram_wave
+            w.memory['selected_kv_cache']['engram_bytes_per_core'] = self.bytes_per_wave
         w.memory['init_minimum_seconds'] = w.memory['per_card_sram_bytes']/w.h['hbm_Bps_per_card']
 
     def version(self, iteration, layer, first):
-        if first//32>=self.waves or not self.kv_sources or layer<self.kv_sources[0] or layer>=40:
+        if first//32 not in self.wave_slots or not self.kv_sources or layer<self.kv_sources[0] or layer>=40:
             return None
         index = max(source for source in self.index_sources if source<=layer)
         kv = max(source for source in self.kv_sources if source<=layer)
@@ -62,9 +86,17 @@ class SelectedKVCache:
         return (iteration,kv,index) if kv==index else None
 
     def offsets(self, cores, first, query):
-        offset = first//32*self.bytes_per_wave+query*QUERY_STRIDE+PREFIX_BYTES
-        assert offset+QUERY_BYTES<=(first//32+1)*self.bytes_per_wave
-        return {core:self.bases[core]+offset for core in cores}
+        slot = self.wave_slots[first//32]
+        offset = query*QUERY_STRIDE+PREFIX_BYTES
+        assert offset+QUERY_BYTES<=self.bytes_per_wave
+        if slot is None:
+            return {core:self.engram_bases[core]+offset for core in cores}
+        return {core:self.bases[core]+slot*self.bytes_per_wave+offset for core in cores}
+
+    def wait_for_engram(self, card, layer, first):
+        if layer==2 and first//32==self.engram_wave:
+            return [self.engram_release[card]]
+        return []
 
     def fill_die_pair(self, w, card, group, first, parts, version, slots, deps, packed_start):
         """Materialize the same selected rows for two head groups on one Die."""
@@ -121,3 +153,55 @@ class SelectedKVCache:
             result[g] = entry
         self.stats['fill_kv_rows'] += 2*sum(p['rows'] for p in parts)*SELECTED_ROWS
         return result
+
+    def expand_l2_die_pair(self, w, card, group, first, parts, version, slots, packed_ready, packed_start):
+        """Convert each query on its packed owner and copy its BF16 rows to the peer."""
+        cores = GROUPS[group:group+2]
+        s = w.s
+        readers = [([old.final_reader] if old is not None and old.final_reader is not None else [])
+                   for _,old,_ in (slots[group],slots[group+1])]
+        engram = self.wait_for_engram(card,2,first)
+        visible = [[],[]]
+        for query in range(max(part['rows'] for part in parts)):
+            source = query%2
+            peer = 1-source
+            assert packed_ready[group+source][query] is not None and packed_ready[group+peer][query] is None
+            lanes = [part['lane'] for part in parts if query<part['rows']]
+            senders = tuple(cores[source][lane] for lane in lanes)
+            offsets = self.offsets(cores[source],first,query)
+            destinations = self.offsets(cores[peer],first,query)
+            meta = dict(attention_local_query=query,selected_kv_version=version,
+                        group_id=group+source,query_first=first)
+            if engram:
+                meta['selected_kv_engram_alias'] = True
+            chunk_rows = w.h.get('nohbm_l2_share_expansion_rows',SELECTED_ROWS)
+            assert SELECTED_ROWS % chunk_rows == 0
+            sends, receives = [], []
+            for start in range(0,SELECTED_ROWS,chunk_rows):
+                shift = start*WIDENED_ROW_BYTES
+                source_offsets = {core:offsets[core]+shift for core in senders}
+                target_offsets = {cores[peer][lane]:destinations[cores[peer][lane]]+shift for lane in lanes}
+                expanded = w.unpack_attention_kv(
+                    card,senders,[chunk_rows]*len(lanes),[0]*len(lanes),
+                    [packed_ready[group+source][query],*readers[source],*engram],
+                    kv_scope='selected_kv_die_shared_expansion',
+                    staging_selected_offset_bytes=packed_start+(query*SELECTED_ROWS+start)*288,
+                    staging_output_offsets=source_offsets,**meta)
+                copied = w.direct_hbm.copy(
+                    card,[(cores[source][lane],cores[peer][lane],chunk_rows*WIDENED_ROW_BYTES)
+                          for lane in lanes],
+                    [expanded,*readers[peer],*engram],'attention.l2_shared_expansion','l2_shared_expansion',
+                    source_offsets=source_offsets,destination_offsets=target_offsets,**meta)
+                sends.append(expanded)
+                receives.append(copied)
+            visible[source].append(s.join('attention.l2_shared_expansion_local_ready',sends)
+                                   if len(sends)>1 else sends[0])
+            visible[peer].append(s.join('attention.l2_shared_expansion_peer_ready',receives)
+                                 if len(receives)>1 else receives[0])
+        self.stats['fill_kv_rows'] += 2*sum(part['rows'] for part in parts)*SELECTED_ROWS
+        entries = {}
+        for side, completions in enumerate(visible):
+            owner = group+side
+            entry = CachedSelection(version,tuple(completions))
+            self.entries[slots[owner][0]] = entries[owner] = entry
+        return entries

@@ -3,7 +3,7 @@ import unittest
 
 from .attention_moe_overlap import AttentionMoEOverlapWorkload, AttentionWave
 from .hbm_workload import BF16_HIDDEN_ROW, MXFP8_HIDDEN_ROW
-from .mapping import AUX, MAIN, ROUTER_K_CORES
+from .mapping import AUX, MAIN, ROUTER_K_CORES, align
 from .pipeline import pack_arrivals, route_ready_groups
 from .server_dispatch import HEADER_BYTES, RELAY_ROW, dispatch_window, relay_dispatch, relay_endpoints
 from .test_hbm_workload import H, M
@@ -22,6 +22,37 @@ def make_workload(*,batch=512,**config):
 
 
 class AttentionMoEOverlapTest(unittest.TestCase):
+    def test_bf16_activation_prefetch_releases_two_operand_slots_in_order(self):
+        runs = []
+        for enabled in (False,True):
+            w = make_workload(expert_balanced_columns=True,nohbm_expert_a_prefetch=enabled)
+            w.s.context['expert_group'] = 0
+            ready = w.s.event('fixture.activation',None)
+            done, = w._panel_gemm(0,'expert.gate','fixture.gate',[(0,32,ready)])
+            runs.append((w,done.end))
+        (baseline,old_ticks),(trial,new_ticks) = runs
+        self.assertEqual(trial.ledger,baseline.ledger)
+        self.assertLess(new_ticks,old_ticks)
+        events = {row['event_id']:row for row in trial.s.events}
+        cubes = [row for row in events.values() if row['op_name']=='expert.gate.panel_accumulate'
+                 and '/Core 0/' in row['resource']]
+        self.assertEqual(len(cubes),30)
+        overlapping = 0
+        for index,cube in enumerate(cubes):
+            read, = [events[dep] for dep in cube['dependency_ids']
+                     if events[dep]['op_name']=='expert.gate.panel_a_read']
+            slot = index%2
+            self.assertEqual(read['activation_panel_slot'],slot)
+            self.assertEqual(cube['activation_panel_slot'],slot)
+            self.assertLessEqual(read['end_tick'],cube['start_tick'])
+            if index>=2:
+                self.assertIn(cubes[index-2]['event_id'],read['dependency_ids'])
+                self.assertLessEqual(cubes[index-2]['end_tick'],read['start_tick'])
+            if index:
+                self.assertLessEqual(cubes[index-1]['end_tick'],cube['start_tick'])
+                overlapping += read['start_tick']<cubes[index-1]['end_tick']
+        self.assertGreater(overlapping,0)
+
     def test_short_bf16_tail_preserves_weights_and_charges_each_accumulator_access(self):
         def paired_gate(short):
             w = make_workload(expert_balanced_columns=True,expert_bf16_m16_tail=short)
@@ -54,6 +85,33 @@ class AttentionMoEOverlapTest(unittest.TestCase):
             self.assertEqual(write['op_name'],prefix+'m16_acc_write')
             self.assertEqual(write['accumulator_offset_in_bank'],e['accumulator_offset_in_bank'])
             self.assertLessEqual(write['end_tick'],e['start_tick'])
+
+    def test_short_down_tail_keeps_the_final_k256_panel_and_accumulator(self):
+        runs = []
+        for enabled in (False,True):
+            w = make_workload(expert_balanced_columns=True, expert_bf16_m16_tail=True,
+                              nohbm_expert_down_m16_tail=enabled)
+            w.s.context['expert_group'] = 0
+            ready = w.s.join('fixture.ready',[])
+            w._panel_gemm(0,'expert.down','fixture.down',[(0,16,ready)])
+            runs.append(w)
+        old,new = runs
+        prefix = 'expert.down.'
+        for op in ('panel_packed_read','output_write'):
+            self.assertEqual(old.ledger[prefix+op],new.ledger[prefix+op])
+        self.assertEqual(old.ledger[prefix+'panel_accumulate']['FLOPs']
+                         -new.ledger[prefix+'panel_accumulate']['FLOPs'],2*16*2304*5120)
+        by_id = {e['event_id']:e for e in new.s.events}
+        core_events = [e for e in new.s.events if '/Core 0/' in (e['resource'] or '')
+                       and e.get('n_offset')==0]
+        cube = [e for e in core_events if e['op_name']==prefix+'panel_accumulate']
+        self.assertEqual([(e['physical_m_rows'],e['k_size']) for e in cube],[(16,512)]*4+[(16,256)])
+        final, = [e for e in core_events if e['op_name']==prefix+'m16_final_read']
+        last, = [by_id[i] for i in final['dependency_ids']]
+        self.assertEqual(last['op_name'],prefix+'m16_acc_write')
+        self.assertEqual(last['k_size'],256)
+        self.assertEqual(last['accumulator_offset_in_bank'],final['accumulator_offset_in_bank'])
+        self.assertLessEqual(last['end_tick'],final['start_tick'])
 
     def test_packed_mx_gate_uses_native_tail_and_operand_dependencies(self):
         w = make_workload(expert_balanced_columns=True,expert_decoded_panels=True,
@@ -302,6 +360,8 @@ class AttentionMoEOverlapTest(unittest.TestCase):
                         index_keep_query_pairs=True,index_mx_prefix=True)
         explicit = make_workload(**settings)
         implicit = make_workload(**settings,index_implicit_positions=True)
+        disjoint = make_workload(**settings,nohbm_index_return_disjoint=True)
+        compact = make_workload(**settings,nohbm_index_mx_tail=True)
         a,b = explicit.index_source_layout(2),implicit.index_source_layout(2)
         stride = implicit.attention_layout['bank_stride_bytes']
         self.assertEqual(a['workspace_used'],b['workspace_used'])
@@ -314,6 +374,21 @@ class AttentionMoEOverlapTest(unittest.TestCase):
         self.assertIn(2,explicit.return_sram_index_aliases)
         self.assertNotIn(2,implicit.return_sram_index_aliases)
         self.assertFalse(implicit.index_source_layout(20)['implicit_positions'])
+        tail = disjoint.return_sram_layout
+        self.assertLessEqual(stride+a['bank_need'],tail['base'])
+        self.assertLessEqual(tail['end'],disjoint.h['core_staging_bytes'])
+        self.assertGreaterEqual(tail['rows'],32)
+        self.assertLess(tail['rows'],explicit.return_sram_layout['rows'])
+        self.assertNotIn(2,disjoint.return_sram_index_aliases)
+        packed = compact.index_source_layout(2)
+        self.assertNotIn('query',packed['bank_fields'])
+        self.assertEqual(packed['bank_fields']['private_keys']['valid_bytes'],32*16*132)
+        saved = align(32*32*128*2)+align(32*16*256)-align(32*16*132)
+        self.assertEqual(a['bank_need']-packed['bank_need'],saved)
+        self.assertEqual(a['workspace_used'],packed['workspace_used'])
+        self.assertEqual(compact.return_sram_layout,explicit.return_sram_layout)
+        self.assertLessEqual(stride+packed['bank_need'],compact.return_sram_layout['base'])
+        self.assertNotIn(2,compact.return_sram_index_aliases)
 
     def test_next_index_prefix_waits_for_previous_workspace_and_is_consumed_once(self):
         w = make_workload(batch=512,decode_layer_wave_handoff=True,mhc_carried_mix=True,
@@ -649,6 +724,54 @@ class AttentionMoEOverlapTest(unittest.TestCase):
         self.assertEqual(w.relay_dispatch_stats['cross_server_contributions'],4)
         self.assertEqual(w.relay_dispatch_stats['server_mesh_fanout_payload_bytes'],
                          MXFP8_HIDDEN_ROW+HEADER_BYTES)
+        self.assertFalse(w.comm_release.pending)
+
+    def test_nohbm_direct_windows_keep_relay_records_and_release_first_wave(self):
+        config = dict(no_hbm=True,moe_receiver_append=True,moe_server_relay_dispatch=True,
+                      moe_relay_duplicate_rows=True,return_ready_order=True,
+                      moe_stream_return_tiles=True,nohbm_return_inbox=True)
+        baseline = make_workload(batch=1024,**config)
+        w = make_workload(batch=1024,nohbm_direct_dispatch_window_rows=32,**config)
+        cursor = 3
+        self.assertEqual(baseline.relay_row_records[cursor],w.relay_row_records[cursor])
+        cross_buckets = 0
+        for owner, buckets in w.routing[cursor].items():
+            joined = {}
+            for bucket, count in buckets.items():
+                if len(bucket)==3 and bucket[2]<0:
+                    cross_buckets += 1
+                    window = bucket[2]+2
+                    self.assertEqual(w.route_group_masks[cursor][owner][bucket],1<<window)
+                    key = bucket[:2]
+                else:
+                    key = bucket
+                joined.setdefault(key,[]).extend(w.return_row_ids[cursor][owner][bucket])
+                self.assertEqual(len(w.return_row_ids[cursor][owner][bucket]),count)
+            self.assertEqual({key:sorted(rows) for key,rows in joined.items()},
+                             {key:list(rows) for key,rows in baseline.return_row_ids[cursor][owner].items()})
+        self.assertGreater(cross_buckets,0)
+        w.route_cursor = cursor+1
+        w.relay_row_records[cursor] = {0:RELAY_ROW.pack(2,8,0,0)+RELAY_ROW.pack(2,9,1,0)}
+        s = w.s
+        w.fp8_spools = {}
+        early = s.event('fixture.early','fixture/early',ticks=10)
+        late = s.event('fixture.late','fixture/late',ticks=1_000_000)
+        w.attention_waves[0] = [AttentionWave(d,d,d,d) for d in (early,late)]
+        w.attention_end_ticks[0] = late.end
+        direct = {(8,0,-2):32,(8,0,-1):1}
+        relay = {(8,0,0):1,(9,1,0):1}
+        buckets = direct|relay
+        masks = {0:{(8,0,-2):1,(8,0,-1):2}}
+        offsets = {(0,*key):0 for key in direct}
+        commits = list(w.dispatch_moe_buckets({0:buckets},None,None,masks,offsets,False))
+        by_bucket = {key[1:]:(count,done) for key,count,done in commits}
+        self.assertEqual({key:count for key,(count,_) in by_bucket.items()},buckets)
+        self.assertEqual(set(w.expert_inbox_claims),{(0,*key) for key in buckets})
+        self.assertLess(by_bucket[8,0,-2][1].end,late.end)
+        self.assertGreater(by_bucket[8,0,-1][1].end,late.end)
+        self.assertEqual(w.pipeline_stats['direct_dispatch_window_buckets'],2)
+        self.assertEqual(w.pipeline_stats['direct_dispatch_window_rows'],33)
+        self.assertEqual(w.relay_dispatch_stats['cross_server_contributions'],2)
         self.assertFalse(w.comm_release.pending)
 
     def test_fabric_multicast_sends_one_copy_to_the_shared_ingress(self):
@@ -1061,6 +1184,28 @@ class AttentionMoEOverlapTest(unittest.TestCase):
         self.assertEqual(len(inputs),8)
         self.assertTrue(all(e['ready_tick']>=max(bank.end,widened.end) for e in inputs))
 
+    def test_early_engram_projection_is_published_once_before_returns(self):
+        w = make_workload(engram_prefetch=True,nohbm_engram_project_before_returns=True)
+        s = w.s
+        token = s.event('fixture.tokens','fixture/tokens',ticks=40)
+        packed = s.event('fixture.packed','fixture/read',[token],ticks=60)
+        w.engram_previous_inputs = [token]
+        w.engram_prefetched_data = {(0,1):(packed,(packed,))}
+        calls = []
+
+        def project(card,dep,rows,layer):
+            staged,_ = w.engram_prefetched_data.pop((card,layer))
+            calls.append((card,dep,rows,layer,s.context['engram_consumer_layer']))
+            w.engram_pending[card,layer] = (staged,)
+
+        w.prefetch_engram = project
+        w.before_moe_returns(0,32,False)
+        self.assertEqual(w.engram_pending,{(0,1):(packed,)})
+        self.assertFalse(w.engram_prefetched_data)
+        w.prefetch_next_engram(1,32)
+        self.assertEqual(calls,[(0,token,32,1,1)])
+        self.assertNotIn('engram_consumer_layer',s.context)
+
     def test_engram_input_segments_fit_hbm_gaps_and_preserve_projection_work(self):
         results = []
         for segmented in (False, True):
@@ -1098,6 +1243,33 @@ class AttentionMoEOverlapTest(unittest.TestCase):
         bulk, tiled = results
         self.assertEqual(bulk[1:],tiled[1:])
         self.assertLess(tiled[0],bulk[0])
+
+    def test_separate_engram_projection_obeys_data_readiness_and_skips_old_bank_lease(self):
+        w = make_workload(
+            batch=512, engram_prefetch=True, engram_wave_handoff=True,
+            nohbm_engram_projection_sram=True, decode_layer_wave_handoff=True,
+            mhc_carried_mix=True, mhc_distributed_norm=True, moe_receiver_append=True,
+            attention_moe_overlap=True, expert_decoded_panels=True, expert_balanced_columns=True,
+            moe_return_source_sram=True, moe_return_sram_spill=True,
+        )
+        s = w.s
+        tokens = s.event('fixture.tokens','fixture/tokens',ticks=1000)
+        arrival = s.event('fixture.arrival','fixture/arrival',[tokens],ticks=1000)
+        old = s.event('fixture.old_bank','fixture/bank',ticks=100_000_000)
+        w.memory['engram_projection_sram'] = w.memory['engram_prefetch']['sram_bytes']
+        w.engram_prefetched_data[0,1] = tokens,(arrival,)
+        w.wave_bank_release[0] = old
+        w.decode_owner_waves[0] = ((0,0),old,(old,))
+        w.prefetch_engram(0,tokens,32,1)
+        projected, = w.engram_pending[0,1]
+        self.assertLess(projected.end,old.end)
+        loads = [e for e in s.events if e['op_name']=='engram.prefetch_wkv_input.hbm']
+        self.assertEqual(len(loads),len(w.weights['1.engram']['shards'])//16)
+        self.assertTrue(all(e['ready_tick']==arrival.end and
+                            e['engram_projection_region']=='engram_projection_sram' for e in loads))
+        s.context['layer_id'] = 1
+        self.assertGreater(w.engram(0,old,32,1).end,old.end)
+        self.assertNotIn((0,1),w.engram_bank_holds)
 
     def test_engram_wave_releases_other_attention_bank_only_after_its_gate(self):
         w = make_workload(

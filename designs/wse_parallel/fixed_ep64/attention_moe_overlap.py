@@ -78,6 +78,8 @@ class AttentionMoEOverlapWorkload(PeerReturnWorkload):
             self.pipeline_stats.update(dispatch_hbm_read_pairs=0,dispatch_hbm_read_max_extra_ticks=0)
         if h.get('moe_dispatch_four_way_hbm'):
             self.pipeline_stats.update(dispatch_hbm_read_triples=0,dispatch_hbm_read_quads=0)
+        if h.get('nohbm_direct_dispatch_window_rows'):
+            self.pipeline_stats.update(direct_dispatch_window_buckets=0,direct_dispatch_window_rows=0)
         if h.get('moe_dispatch_pair_store_hbm'):
             self.pipeline_stats.update(dispatch_hbm_store_pairs=0,dispatch_hbm_store_max_extra_ticks=0)
         self.router_weight_ready = [{} for _ in range(h['cards'])]
@@ -110,7 +112,8 @@ class AttentionMoEOverlapWorkload(PeerReturnWorkload):
             if self.early_panel_layout is None:
                 raise ValueError('index-layer expert overlap requires early panel mode')
             self.allocate_early_index_staging()
-            if h.get('expert_up_panel_cache') and not h.get('attention_selected_kv_cache'):
+            if (h.get('expert_up_panel_cache') and not h.get('attention_selected_kv_cache')
+                    and not h.get('no_hbm')):
                 self.allocate_up_panel_cache()
         if h.get('engram_prefetch'):
             self.allocate_engram_prefetch()
@@ -125,7 +128,7 @@ class AttentionMoEOverlapWorkload(PeerReturnWorkload):
             if not h.get('attention_stream_kv_queries'):
                 raise ValueError('selected KV cache requires per-query KV streaming')
             self.selected_kv_cache = SelectedKVCache(self)
-            if h.get('expert_up_panel_cache'):
+            if h.get('expert_up_panel_cache') and not h.get('no_hbm'):
                 # Keep the long-lived attention layout identical to the
                 # layout without expert caching. Use only its remaining SRAM.
                 self.allocate_up_panel_cache()
@@ -270,7 +273,7 @@ class AttentionMoEOverlapWorkload(PeerReturnWorkload):
         memory = self.memory
         memory['hb_workspace_spool'] += size
         memory['per_card_hbm_bytes'] += size
-        if memory['per_card_hbm_bytes'] > self.h['hbm_bytes_per_card']:
+        if not self.h.get('no_hbm') and memory['per_card_hbm_bytes'] > self.h['hbm_bytes_per_card']:
             raise ValueError('Engram prefetch spool exceeds HBM capacity')
         aux_rows = (rows*24+len(AUX)-1)//len(AUX)
         aux_size = align(aux_rows*264)+align(aux_rows*512)
@@ -331,6 +334,8 @@ class AttentionMoEOverlapWorkload(PeerReturnWorkload):
     def before_moe_returns(self, layer, q, draft):
         if not draft and self.h.get('engram_lookup_before_returns'):
             self.reserve_next_engram_lookup(layer,q)
+        if not draft and layer==0 and self.h.get('nohbm_engram_project_before_returns'):
+            self.prefetch_next_engram(1,q)
         if not draft and self.h.get('index_prefix_before_returns'):
             self.prefetch_next_index_prefix(layer+1)
 
@@ -352,16 +357,21 @@ class AttentionMoEOverlapWorkload(PeerReturnWorkload):
             self.prefetched_index_prefix[key] = prefetch_immutable_prefix(
                 self,card,126976//2,release,layout)
 
+    def prefetch_next_engram(self, layer, q):
+        s = self.s
+        s.context['engram_consumer_layer'] = layer
+        try:
+            for card,dep in enumerate(self.engram_previous_inputs):
+                if (card,layer) not in self.engram_pending:
+                    self.prefetch_engram(card,dep,q,layer)
+        finally:
+            s.context.pop('engram_consumer_layer')
+
     def moe(self, inputs, q, draft):
         result = super().moe(inputs,q,draft)
         layer = self.s.context['layer_id']
         if self.h.get('engram_prefetch') and not draft and layer+1 in (1,14):
-            try:
-                self.s.context['engram_consumer_layer'] = layer+1
-                for card, dep in enumerate(self.engram_previous_inputs):
-                    self.prefetch_engram(card,dep,q,layer+1)
-            finally:
-                self.s.context.pop('engram_consumer_layer')
+            self.prefetch_next_engram(layer+1,q)
         return result
 
     def prefetch_engram_data(self, card, dep, q):
@@ -397,16 +407,24 @@ class AttentionMoEOverlapWorkload(PeerReturnWorkload):
         packed,stored = self.prefetch_engram_data(card,dep,q) if prepared is None else prepared
         key = f'{layer}.engram'
         weight = self.weights[key]
-        acquire = [(s.join('engram.prefetch_staging_acquire',
-                           [self.wave_bank_release[card],*self.expert_banks.get((card,group),())]),group)
-                   for group in range(len(GROUPS))]
+        if self.h.get('nohbm_engram_projection_sram'):
+            # The retained outputs and single-wave scratch live outside both
+            # Attention banks. Cube/SRAM/NoC contention still goes through
+            # their ordinary resource schedulers.
+            assert 'engram_projection_sram' in self.memory and isinstance(stored, tuple)
+            acquire = [(packed, group) for group in range(len(GROUPS))]
+        else:
+            acquire = [(s.join('engram.prefetch_staging_acquire',
+                               [self.wave_bank_release[card],*self.expert_banks.get((card,group),())]),group)
+                       for group in range(len(GROUPS))]
         ordered = sorted(acquire,key=lambda item: (item[0].end,item[1]))
         if 'wave_layout' in layout:
             waves = self.project_engram_waves(card,q,key,stored,ordered,layout)
             published = s.join('engram.prefetch_projection_visible',waves)
             self.engram_pending[card,layer] = waves
             self.engram_prefetch_profile.append(dict(card=card,layer=layer,issue_tick=dep.end,
-                packed_tick=packed.end,widened_tick=stored.end,acquire_tick=ordered[0][0].end,
+                packed_tick=packed.end,widened_tick=max(d.end for d in stored) if isinstance(stored, tuple) else stored.end,
+                acquire_tick=ordered[0][0].end,
                 projected_tick=published.end,wave_projected_ticks=[d.end for d in waves]))
             return
         outputs = []
@@ -441,8 +459,15 @@ class AttentionMoEOverlapWorkload(PeerReturnWorkload):
     def project_engram_waves(self, card, q, key, stored, groups, layout):
         s = self.s
         wave_layout = layout['wave_layout']
+        projection_metadata = (dict(engram_projection_region='engram_projection_sram')
+                               if self.h.get('nohbm_engram_projection_sram') else {})
         weight = self.weights[key]
         leases = {group:ready for ready,group in groups}
+        coalesced_input = self.h.get('nohbm_engram_coalesced_input')
+        input_slots = self.h.get('nohbm_engram_input_slots',1)
+        if input_slots > 1:
+            input_offsets = self.memory['engram_projection_sram']['input_offsets']
+            input_release = [None]*input_slots
         weights = {}
         for _,group in groups:
             cores = GROUPS[group]
@@ -454,23 +479,44 @@ class AttentionMoEOverlapWorkload(PeerReturnWorkload):
             for wave,first in enumerate(range(0,q,WAVE_ROWS)):
                 rows = min(WAVE_ROWS,q-first)
                 output = wave_layout['projection_base']+wave*wave_layout['projection_stride']
-                s.context.update(engram_row_first=first,engram_projection_offset=output)
+                s.context.update(engram_row_first=first,engram_projection_offset=output,**projection_metadata)
+                source = stored[wave] if isinstance(stored, tuple) else stored
+                transfer = dict(spool_offset_bytes=layout['widened_offset']+first*6144*2,
+                                staging_offset_bytes=0,row_first=first,row_count=rows)
+                shared_input = None
+                if coalesced_input:
+                    # Keep the output and partial-sum scratch serial per group.
+                    # Only the SRAM slots for widened activations may overlap.
+                    if input_slots > 1:
+                        slot = wave%input_slots
+                        s.context['engram_input_offset'] = input_offsets[slot]
+                        transfer['staging_offset_bytes'] = input_offsets[slot]
+                        prior = (input_release[slot],)
+                    else:
+                        prior = leases.values()
+                    shared_input = s.direct_read(card,[(core,rows*6144*2) for core in MAIN],
+                        [source,*prior],'engram.prefetch_wkv_input',**transfer)
                 projected = []
                 for _,group in groups:
                     cores = GROUPS[group]
-                    loaded = s.direct_read(card,[(core,rows*6144*2) for core in cores],
-                        [stored,leases[group]],'engram.prefetch_wkv_input',group_id=group,
-                        spool_offset_bytes=layout['widened_offset']+first*6144*2,
-                        staging_offset_bytes=0,row_first=first,row_count=rows)
+                    loaded = shared_input if coalesced_input else s.direct_read(
+                        card,[(core,rows*6144*2) for core in cores],[source,leases[group]],
+                        'engram.prefetch_wkv_input',group_id=group,**transfer)
                     self.weights[key] = weights[group]
-                    done = self.gemm(card,'engram.key_value',key,rows,[loaded])
+                    deps = [loaded,leases[group]] if input_slots>1 else [loaded]
+                    done = self.gemm(card,'engram.key_value',key,rows,deps)
                     leases[group] = done
                     projected.append(done)
                 waves.append(s.join('engram.prefetch_projection_wave_visible',projected))
+                if input_slots > 1:
+                    input_release[slot] = waves[-1]
         finally:
             self.weights[key] = weight
             s.context.pop('engram_row_first',None)
             s.context.pop('engram_projection_offset',None)
+            s.context.pop('engram_input_offset',None)
+            if projection_metadata:
+                s.context.pop('engram_projection_region',None)
         return tuple(waves)
 
     def engram(self, card, dep, q, layer):
@@ -481,6 +527,8 @@ class AttentionMoEOverlapWorkload(PeerReturnWorkload):
             s = self.s
             waves = self.decode_input_waves(card,dep,layer)
             layout = self.memory['engram_prefetch']['wave_layout']
+            separate = self.h.get('nohbm_engram_projection_sram')
+            projection_metadata = dict(engram_projection_region='engram_projection_sram') if separate else {}
             updated = []
             for wave,(first,weight_rows) in enumerate(zip(range(0,q,WAVE_ROWS),projected,strict=True)):
                 rows = min(WAVE_ROWS,q-first)
@@ -489,10 +537,14 @@ class AttentionMoEOverlapWorkload(PeerReturnWorkload):
                 updated.append(self.stage(card,'engram.gate_norm_residual',
                     [waves[wave] if waves else dep,weight_rows],rows*5120*24,
                     rows*5120*4,cores=MAIN,engram_row_first=first,engram_projection_offset=output,
-                    staging_input_offsets=offsets,staging_output_offsets=offsets,output_bytes=rows*5120*8))
+                    staging_input_offsets=offsets,staging_output_offsets=offsets,output_bytes=rows*5120*8,
+                    **projection_metadata))
             complete = s.join('engram.residuals_visible',updated)
             self.decode_owner_waves[card] = ((self.iteration,layer-1),complete,tuple(updated))
-            self.engram_bank_holds[card,layer] = complete
+            if layer==1 and self.h.get('nohbm_kv_reuse_engram_sram'):
+                self.selected_kv_cache.engram_release[card] = complete
+            if not separate:
+                self.engram_bank_holds[card,layer] = complete
             return complete
         ready = self.s.join('engram.gate_input_ready',[dep,projected])
         return self.stage(card,'engram.gate_norm_residual',[ready],q*5120*24,q*5120*4,cores=MAIN)
@@ -741,9 +793,13 @@ class AttentionMoEOverlapWorkload(PeerReturnWorkload):
         for owner, counts in route.items():
             for bucket, count in counts.items():
                 dest,slot = bucket[:2]
+                windowed_direct = len(bucket)==3 and bucket[2]<0
                 if use_relay and owner//CARDS_PER_SERVER != dest//CARDS_PER_SERVER and (
-                        not selective_relay or len(bucket)==3):
+                        not selective_relay or (len(bucket)==3 and not windowed_direct)):
                     continue
+                if windowed_direct:
+                    self.pipeline_stats['direct_dispatch_window_buckets'] += 1
+                    self.pipeline_stats['direct_dispatch_window_rows'] += count
                 mask = masks[owner][bucket]
                 groups = [w for i,w in enumerate(self.attention_waves[owner]) if (mask >> i) & 1]
                 routed = s.join('moe.dispatch_required_routes', [w.routed for w in groups])
@@ -775,7 +831,7 @@ class AttentionMoEOverlapWorkload(PeerReturnWorkload):
                               producer.routed,producer.packed_input))
             assert cross_rows == sum(count for bucket,count in counts.items()
                                      if owner//CARDS_PER_SERVER != bucket[0]//CARDS_PER_SERVER
-                                     and (not selective_relay or len(bucket)==3))
+                                     and (not selective_relay or (len(bucket)==3 and bucket[2]>=0)))
         early_slots = self.moe_early_expert_slots(s.context['layer_id'],draft)
         deferred = None
         if early_slots is not None:

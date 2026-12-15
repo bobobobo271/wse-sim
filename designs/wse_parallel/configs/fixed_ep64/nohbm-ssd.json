@@ -1,0 +1,8 @@
+{
+  "provenance": "Illustrative SSD service scenario, not measured or tied to a drive SKU",
+  "read_iops": 4000000,
+  "queue_depth": 256,
+  "read_latency_us": 40,
+  "read_Bps": 32000000000,
+  "gather_Bps": 64000000000
+}

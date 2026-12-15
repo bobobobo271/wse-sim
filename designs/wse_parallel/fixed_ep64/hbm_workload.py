@@ -20,7 +20,13 @@ MXFP8_HIDDEN_ROW = 5120+5120//32
 class HBMDirectMixin:
     def __init__(self,*args,**kwargs):
         super().__init__(*args,**kwargs)
-        self.direct_hbm=install_direct_hbm(self.s)
+        if self.h.get('no_hbm'):
+            from .nohbm import SramBacking
+            self.direct_hbm = SramBacking(self.s)
+            self.s.direct_read = self.direct_hbm.read
+            self.s.direct_write = self.direct_hbm.write
+        else:
+            self.direct_hbm=install_direct_hbm(self.s)
         self.fp8_spools = None
         if self.h.get('fp8_dispatch', False):
             if 'ssm_vector' not in self.h or self.pipeline_policy != 'expert_streaming':
@@ -30,7 +36,7 @@ class HBMDirectMixin:
             self.memory['fp8_dispatch_spool_bytes'] = packed_bytes
             self.memory['hb_workspace_spool'] += packed_bytes
             self.memory['per_card_hbm_bytes'] += packed_bytes
-            if self.memory['per_card_hbm_bytes'] > self.h['hbm_bytes_per_card']:
+            if not self.h.get('no_hbm') and self.memory['per_card_hbm_bytes'] > self.h['hbm_bytes_per_card']:
                 raise ValueError('FP8 dispatch spool exceeds card HBM capacity')
         from .comm_slots import CommSlots
         self.comm_release=CommSlots(self.h.get('comm_slots',1),self.h['core_comm_bytes'])
