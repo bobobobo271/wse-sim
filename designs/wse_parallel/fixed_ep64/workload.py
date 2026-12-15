@@ -711,6 +711,9 @@ class Workload(PreviousWorkload):
     def before_moe_returns(self, layer, q, draft):
         """Allow independent traffic to reserve existing resources before returns."""
 
+    def before_target_embedding(self, dependencies, q):
+        """Reserve input-dependent work when draft verification tokens are known."""
+
     def moe_early_expert_slots(self, layer, draft):
         if draft or not self.h.get('moe_interleave_dispatch_return'):
             return None
@@ -980,6 +983,8 @@ class Workload(PreviousWorkload):
                     before_layer(layer, frontier)
                 s.advance_frontier(frontier)
                 s.context['layer_id']=layer;draft=layer>=40;q=self.b*(3 if draft else 4)
+                if layer==0:
+                    self.before_target_embedding(deps,q)
                 if self.h.get('progress') and layer in (40,0,10,20,30):print(f'B={self.batch} iteration={it} layer={layer}',flush=True)
                 if layer in (40,0):deps=[self.stage(c,'draft.embedding' if draft else 'target.embedding',[d],q*5120*2,q*5120*2,cores=AUX) for c,d in enumerate(deps)]
                 if layer in (1,14):deps=[self.engram(c,d,q,layer) for c,d in enumerate(deps)]

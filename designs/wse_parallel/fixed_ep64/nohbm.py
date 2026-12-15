@@ -174,26 +174,31 @@ class SramBacking:
         return BANKS[index % len(BANKS)]
 
     def read(self, card, destinations, deps, name, **meta):
-        if self.return_inbox and name == 'moe.peer_return_gather':
+        if self.return_inbox and name == 'moe.peer_return_gather' and self.s.context['layer_id'] < 40:
             return self.return_inbox.gather(card,destinations,deps,meta)
-        if self.expert_inboxes and name in ('expert.mxfp8_input', 'expert.mxfp8_input_gather'):
+        if self.expert_inboxes and name in ('expert.input', 'expert.mxfp8_input', 'expert.mxfp8_input_gather'):
             slot = meta['physical_slot']
             core, offset, size = self.expert_inboxes[slot]
             first = meta.get('source_row_offset', meta.get('input_row_offset', 0))
+            row_bytes = BF16_HIDDEN_ROW if name == 'expert.input' else MXFP8_HIDDEN_ROW
             payload = destinations[0][1]
             assert tuple(dest for dest, _ in destinations) == GROUPS[slot]
             assert all(count == payload for _, count in destinations)
-            assert (first * MXFP8_HIDDEN_ROW + payload) <= size
+            assert (first * row_bytes + payload) <= size
             # A tile is replicated at the consumer. The inbox owns it once.
             moves = [(core, dest, payload) for dest, _ in destinations]
+            if 'packed_a_buffer_offset' in meta:
+                row = meta.get('destination_buffer_row_offset',0)
+                dst = meta['packed_a_buffer_offset']+row*MXFP8_HIDDEN_ROW
+                meta['destination_offset_bytes'] = dst
             self.stats['expert_inbox_multicast_tiles'] += 1
             return self.copy(card, moves, deps, name, 'expert_inbox', multicast=True, copy_local=True,
-                             inbox_offset_bytes=offset + first * MXFP8_HIDDEN_ROW, **meta)
+                             inbox_offset_bytes=offset + first * row_bytes, **meta)
         if self.shared_inputs and name == 'shared.input':
             assert tuple(dest for dest, _ in destinations) == GROUPS[7]
             payload = destinations[0][1]
             assert all(size == payload for _, size in destinations)
-            offsets = self._shared_offsets(meta['input_row_offset']*BF16_HIDDEN_ROW, payload)
+            offsets = self._shared_offsets(meta.get('input_row_offset',0)*BF16_HIDDEN_ROW, payload)
             part = payload // len(self.shared_inputs)
             moves = [(source, dest, part) for dest, _ in destinations for source in self.shared_inputs]
             return self.copy(card, moves, deps, name, 'shared_input', multicast=True,
@@ -231,14 +236,19 @@ class SramBacking:
         return s.join(name+'.visible',writes)
 
     def write(self, card, sources, deps, name, **meta):
-        if self.return_inbox and name == 'moe.peer_return_commit':
+        if self.return_inbox and name == 'moe.peer_return_commit' and 'return_row_ids' in meta:
             return self.return_inbox.receive(card,sources,deps,meta['return_row_ids'],meta['return_map_first'])
         if self.expert_inboxes and name == 'moe.dispatch_spool_write':
             slot = meta['physical_slot']
             core, offset, capacity = self.expert_inboxes[slot]
             assert len(sources) == 1 and sources[0][0] == core
-            assert 'append_claim_id' in meta
             size = sources[0][1]
+            if 'append_claim_id' not in meta:
+                assert self.s.context['layer_id'] in (40,41,42)
+                assert size == meta['input_rows']*BF16_HIDDEN_ROW
+                address = offset + meta['input_row_offset']*BF16_HIDDEN_ROW
+                assert address+size <= offset+capacity
+                meta['inbox_offset_bytes'] = address
             version = (self.s.context['iteration_id'], self.s.context['layer_id'], card, slot)
             self.expert_inbox_written[version] += size
             assert self.expert_inbox_written[version] <= capacity
@@ -246,7 +256,7 @@ class SramBacking:
                              inbox_base_bytes=offset, **meta)
         if self.shared_inputs and name == 'shared.input_spool_write':
             assert tuple(core for core, _ in sources) == MAIN
-            offsets = self._shared_offsets(meta['tensor_offset_bytes'], sum(size for _, size in sources))
+            offsets = self._shared_offsets(meta.get('tensor_offset_bytes',0),sum(size for _, size in sources))
             banks = tuple(self.shared_inputs)
             workers_per_bank = len(MAIN)//len(banks)
             moves = [(core, banks[i//workers_per_bank], size) for i, (core, size) in enumerate(sources)]
@@ -313,7 +323,7 @@ class SramBacking:
         start, _ = self.s.common_window(ready, uses, lambda _: span)
         return start, start + span
 
-    def host_read(self, card, endpoints, pages, deps, name, **meta):
+    def host_read(self, card, endpoints, pages, deps, name, *, ssd_pages_per_io=1, **meta):
         """One modeled queue per SSD, one gather engine and one H2D link."""
         if not pages:
             return self.s.join(name + '.cache_hit', deps)
@@ -327,7 +337,10 @@ class SramBacking:
         physical = pages * PAGE
         useful = sum(size for _, size in endpoints)
         sustain_iops = min(cfg['read_iops'], cfg['queue_depth'] * 1_000_000 // cfg['read_latency_us'])
-        duration = max(ticks(pages, sustain_iops), ticks(physical, cfg['read_Bps']))
+        commands = (pages+ssd_pages_per_io-1)//ssd_pages_per_io
+        duration = max(ticks(commands, sustain_iops), ticks(physical, cfg['read_Bps']))
+        if ssd_pages_per_io!=1:
+            meta.update(ssd_pages_per_io=ssd_pages_per_io,ssd_commands=commands)
         first = s.event(name + '.ssd_first_access', None, deps)
         disk = s.event(name + '.ssd_pages', ssd, [first],
                        not_before=first.end + cfg['read_latency_us'] * 66_000,
@@ -364,6 +377,7 @@ class NoHBMWorkload(AttentionMoEOverlapWorkload):
         self.selected_kv_waves = {}
         self.l2_replica_visible = {}
         self.l2_prefix_restored = {}
+        self.l2_prefix_pending = {}
         self.shared_combine_release = {}
         self._place_storage()
 
@@ -434,15 +448,18 @@ class NoHBMWorkload(AttentionMoEOverlapWorkload):
                 assert cold_rows <= L2_SHARED_ROWS and cold_rows%shard_rows==0
                 memory['l2_ssd_prefix_restore'] = dict(rows=cold_rows,
                     prefix_bytes=cold_rows*L2_PACKED_ROW_BYTES,
-                    issue_layer=self.h['nohbm_l2_restore_layer'],chunk_rows=L2_RESTORE_CHUNK_ROWS)
+                    issue_layer=self.h['nohbm_l2_restore_layer'],
+                    chunk_rows=self.h.get('nohbm_l2_restore_chunk_rows',L2_RESTORE_CHUNK_ROWS))
         if self.h.get('nohbm_expert_inbox'):
-            # Draft entries have three physical slots. Keep room for every
-            # backbone expert across both sets of the frozen EP64 route plan.
             backbone_routes = [totals for totals in self.route_totals if totals.shape[1] == 7]
+            draft_routes = [totals for totals in self.route_totals if totals.shape[1] == 3]
             for slot in range(7):
                 rows = max(int(totals[:, slot].max()) for totals in backbone_routes)
-                core = GROUPS[slot][0]
                 size = rows * MXFP8_HIDDEN_ROW
+                if slot < 3 and self.h.get('nohbm_full_step'):
+                    draft_rows = max(int(totals[:, slot].max()) for totals in draft_routes)
+                    size = max(size, draft_rows * BF16_HIDDEN_ROW)
+                core = GROUPS[slot][0]
                 offset = reserve(core, f'routed_expert_{slot}_inbox', size, 'sram_backing')
                 backing.expert_inboxes[slot] = (core, offset, size)
             memory['expert_inbox_sram'] = backing.expert_inboxes
@@ -614,7 +631,7 @@ class NoHBMWorkload(AttentionMoEOverlapWorkload):
 
     def moe_return(self, dest, slot, owner, count, deps, **meta):
         inbox = self.direct_hbm.return_inbox
-        if inbox and dest == owner:
+        if inbox and dest == owner and 'return_row_ids' in meta:
             assert len(meta['return_row_ids']) == count
             inbox.record(owner,None,meta['return_row_ids'])
         return super().moe_return(dest,slot,owner,count,deps,**meta)
@@ -625,7 +642,8 @@ class NoHBMWorkload(AttentionMoEOverlapWorkload):
         return super().return_receiver_core(owner,dest,slot,ready)
 
     def commit_received_return(self, owner, core, rows, received, info):
-        if not (self.h.get('nohbm_return_unpack_on_bank') and info.get('return_wire_dtype')=='mxfp8'):
+        if not (self.h.get('nohbm_return_unpack_on_bank') and info.get('return_wire_dtype')=='mxfp8'
+                and 'return_row_ids' in info):
             return super().commit_received_return(owner,core,rows,received,info)
         s = self.s
         inbox = self.direct_hbm.return_inbox
@@ -759,7 +777,8 @@ class NoHBMWorkload(AttentionMoEOverlapWorkload):
         groups = GROUPS[::2]
         source = groups[0]
         lanes = len(source)
-        visible = []
+        pending,visible = [],[]
+        defer_replicas = self.h.get('nohbm_l2_restore_defer_replicas')
         for first in range(0,restore['rows'],restore['chunk_rows']):
             count = min(restore['chunk_rows'],restore['rows']-first)
             assert first%lanes == count%lanes == 0
@@ -772,14 +791,33 @@ class NoHBMWorkload(AttentionMoEOverlapWorkload):
             landed = self.direct_hbm.host_read(
                 card,[(core,bytes_per_lane) for core in source],pages,[dep],
                 'kv.l2_prefix_restore',
+                ssd_pages_per_io=self.h.get('nohbm_l2_restore_pages_per_io',1),
                 issue_layer=restore['issue_layer'],destination_offsets={core:offsets[core] for core in source},**info)
-            moves = [(src,target[lane],bytes_per_lane)
-                     for target in groups[1:] for lane,src in enumerate(source)]
-            visible.append(self.direct_hbm.copy(
-                card,moves,[landed],'kv.l2_prefix_restore_replicas','l2_prefix_restore',
-                multicast=True,source_offsets={core:offsets[core] for core in source},
-                destination_offsets={core:offsets[core] for group in groups[1:] for core in group},**info))
-        self.l2_prefix_restored[card] = s.join('kv.l2_prefix_restored',visible)
+            chunk = (landed,bytes_per_lane,offsets,info)
+            if defer_replicas:
+                pending.append(chunk)
+            else:
+                visible.append(self.copy_l2_prefix_chunk(card,*chunk))
+        if defer_replicas:
+            assert card not in self.l2_prefix_pending
+            self.l2_prefix_pending[card] = pending
+            return None
+        restored = s.join('kv.l2_prefix_restored',visible)
+        self.l2_prefix_restored[card] = restored
+        return restored
+
+    def copy_l2_prefix_chunk(self, card, landed, bytes_per_lane, offsets, info):
+        source,*targets = GROUPS[::2]
+        moves = [(src,target[lane],bytes_per_lane)
+                 for target in targets for lane,src in enumerate(source)]
+        return self.direct_hbm.copy(
+            card,moves,[landed],'kv.l2_prefix_restore_replicas','l2_prefix_restore',
+            multicast=True,source_offsets={core:offsets[core] for core in source},
+            destination_offsets={core:offsets[core] for group in targets for core in group},**info)
+
+    def finish_l2_prefix_restore(self, card):
+        visible = [self.copy_l2_prefix_chunk(card,*chunk) for chunk in self.l2_prefix_pending.pop(card)]
+        self.l2_prefix_restored[card] = self.s.join('kv.l2_prefix_restored',visible)
         return self.l2_prefix_restored[card]
 
     def gather_l2_replicas(self, card, sizes, offsets, deps, version, meta, *, retain=True):
@@ -803,7 +841,24 @@ class NoHBMWorkload(AttentionMoEOverlapWorkload):
             layout = {core:offset+start for core,offset in offsets.items()}
             info = dict(meta,staging_offset_bytes=meta['staging_offset_bytes']+start,
                         attention_local_query=query)
-            ready,inputs = self.gather_l2_replica_batch(card,payloads,layout,deps,version,info,retain=retain)
+            chunk = self.h.get('nohbm_l2_gather_rows',SELECTED_ROWS) if not retain else SELECTED_ROWS
+            if chunk==SELECTED_ROWS:
+                ready,inputs = self.gather_l2_replica_batch(card,payloads,layout,deps,version,info,retain=retain)
+            else:
+                assert self.h.get('nohbm_l2_share_expansion')
+                chunk_bytes = chunk*L2_PACKED_ROW_BYTES
+                chunk_payloads = dict.fromkeys(payloads,chunk_bytes)
+                segments = []
+                for first in range(0,SELECTED_ROWS,chunk):
+                    shift = first*L2_PACKED_ROW_BYTES
+                    destination = {core:address+shift for core,address in layout.items()}
+                    arrived,_ = self.gather_l2_replica_batch(
+                        card,chunk_payloads,destination,deps,version,
+                        dict(info,selected_row_first=first,selected_row_count=chunk),retain=False)
+                    segments.append(arrived)
+                ready = tuple(None if segments[0][g] is None else tuple(part[g] for part in segments)
+                              for g in range(len(GROUPS)))
+                inputs = ()
             query_ready.append(ready)
             retained.extend(inputs)
         if retain:
@@ -813,7 +868,8 @@ class NoHBMWorkload(AttentionMoEOverlapWorkload):
 
     def gather_l2_replica_batch(self, card, sizes, offsets, deps, version, meta, *, retain):
         inputs = []
-        query = {key:meta[key] for key in ('attention_local_query',) if key in meta}
+        query = {key:meta[key] for key in ('attention_local_query','selected_row_first','selected_row_count')
+                 if key in meta}
         share = not retain and self.h.get('nohbm_l2_share_expansion')
         owner = (query['attention_local_query']%2 if share
                  else int(retain or not self.h.get('nohbm_l2_direct_owner_gather')))
@@ -858,12 +914,14 @@ class NoHBMWorkload(AttentionMoEOverlapWorkload):
 
     def selected_delivery(self, card, parts, first, layer, deps, **meta):
         rows = sum(p['rows'] for p in parts) * SELECTED_ROWS
-        if layer > 2:
+        kv_source = max(source for source in self.m['kv_source_layers'] if source<=layer)
+        index_source = max(source for source in self.m['index_source_layers'] if source<=layer)
+        if layer > index_source:
             self.kv_stats['cross_layer_selected_rows'] += rows
-        version = dict(kv_source_layer=2, index_source_layer=2, query_first=first)
+        version = dict(kv_source_layer=kv_source,index_source_layer=index_source,query_first=first)
         sizes = {p['lane']: p['rows']*SELECTED_ROWS*288 for p in parts}
         kv_banks = self.direct_hbm.kv_banks
-        if not self.h.get('nohbm_die_selected_kv'):
+        if not self.h.get('nohbm_die_selected_kv') or layer>=8:
             self.kv_stats['history_sram_selected_rows'] += rows
             moves = [(kv_banks[lane], group[lane], size)
                      for group in GROUPS for lane, size in sizes.items()]
@@ -1010,15 +1068,64 @@ class NoHBMWorkload(AttentionMoEOverlapWorkload):
             query_first=first, ring_size=128,
             ring_offsets={core: layout['offsets'][core]+row_base for core in banks})
 
-    def issue_engram(self, card, ready, q):
+    def expand_die_swa_history(self, card, first, layer, reuse_layout, acquired, widened_base):
+        """Decode one ring at its owner and deliver its exact lane-local slices."""
+        assert first%32==0 and len(reuse_layout)==16
+        s = self.s
+        layout = self.memory['die_swa']
+        row_base = (layer*(self.b//8)+first//32)*layout['bytes_per_ring']
+        readers, delivered = [], []
+        row_bytes = 512*2
+        for die,banks in enumerate(self.swa_banks):
+            groups = GROUPS[2*die:2*die+2]
+            for i,source in enumerate(banks):
+                request = first//4+i
+                assert source==groups[1][2*i]
+                assert reuse_layout[2*i] == ((request,0,128),)
+                assert reuse_layout[2*i+1] == ((request,2,126),)
+            offsets = {core:layout['offsets'][core]+row_base for core in banks}
+            ready = self.unpack_attention_kv(
+                card,banks,[0]*len(banks),[128]*len(banks),[acquired],
+                kv_scope='swa_ring_owner',staging_input_offsets=offsets,
+                staging_output_offset_bytes=widened_base,query_first=first,die=die)
+            readers.append(ready)
+            peers = [(source,group[2*i+side])
+                     for i,source in enumerate(banks) for group in groups for side in (0,1)
+                     if group[2*i+side]!=source]
+            common = [(source,target,126*row_bytes) for source,target in peers]
+            left = set(groups[0][::2])
+            leading = [(source,target,2*row_bytes) for source,target in peers if target in left]
+            suffix = self.direct_hbm.copy(
+                card,common,[ready],'attention.swa_die_expanded_common','swa_expanded',multicast=True,
+                source_offsets=dict.fromkeys(banks,widened_base+2*row_bytes),
+                destination_offsets={target:widened_base+(2*row_bytes if target in left else 0)
+                                     for _,target,_ in common},query_first=first,die=die)
+            prefix = self.direct_hbm.copy(
+                card,leading,[ready],'attention.swa_die_expanded_leading','swa_expanded',multicast=True,
+                source_offsets=dict.fromkeys(banks,widened_base),
+                destination_offsets=dict.fromkeys(left,widened_base),query_first=first,die=die)
+            visible = s.join('attention.swa_die_expanded_visible',[ready,suffix,prefix])
+            delivered.extend((visible,visible))
+        return readers,delivered
+
+    def before_target_embedding(self, dependencies, q):
+        for card,dep in enumerate(dependencies):
+            self.issue_engram(card,dep,q)
+
+    def issue_engram(self, card, ready, q, *, consumer_layer=1):
         """Token IDs are an input of this isolated target window."""
         s = self.s
-        s.context['engram_consumer_layer'] = 1
+        prior_consumer = s.context.get('engram_consumer_layer')
+        s.context['engram_consumer_layer'] = consumer_layer
+        layer_meta = dict(engram_layer=consumer_layer) if consumer_layer!=1 else {}
         try:
             issue = self.stage(card, 'engram.hash', [ready], q*ENGRAM_ROWS_PER_QUERY*32,
                                q*ENGRAM_ROWS_PER_QUERY*8, cores=AUX)
             waves = []
+            restore_after = self.h.get('nohbm_l2_restore_after_engram_waves')
             for first in range(0, q, 32):
+                if consumer_layer==1 and restore_after is not None and first//32==restore_after:
+                    self.issue_l2_prefix_restore(card,ready)
                 rows = min(q-first, 32) * ENGRAM_ROWS_PER_QUERY
                 counts = [split(rows, len(AUX), i) for i in range(len(AUX))]
                 # The default cold scatter puts every row on a separate page.
@@ -1026,12 +1133,12 @@ class NoHBMWorkload(AttentionMoEOverlapWorkload):
                 if self.engram_hot_rows is not None:
                     offset = first*ENGRAM_ROWS_PER_QUERY
                     addresses = self.engram_trace[card][offset:offset+rows]
-                    loaded = self.load_engram_hot_wave(card, first, issue, addresses, counts)
+                    loaded = self.load_engram_hot_wave(card, first, issue, addresses, counts, **layer_meta)
                 else:
                     pages = rows if self.engram_pages is None else self.engram_pages[card][first//32]
                     loaded = self.direct_hbm.host_read(
                         card, [(core,n*ENGRAM_ROW_BYTES) for core,n in zip(AUX,counts)],
-                        pages, [issue], 'engram.lookup', query_first=first)
+                        pages, [issue], 'engram.lookup', query_first=first, **layer_meta)
                 unpacked = self.stage(card, 'engram.prefetch_unpack', [loaded], 0, 0, cores=AUX,
                                       per_core=[(n*256*3, n*ENGRAM_ROW_BYTES) for n in counts],
                                       outputs=[n*512 for n in counts],
@@ -1040,12 +1147,15 @@ class NoHBMWorkload(AttentionMoEOverlapWorkload):
                 waves.append(unpacked)
             self.engram_data[card] = (issue, tuple(waves))
         finally:
-            del s.context['engram_consumer_layer']
+            if prior_consumer is None:
+                del s.context['engram_consumer_layer']
+            else:
+                s.context['engram_consumer_layer'] = prior_consumer
 
-    def load_engram_hot_wave(self, card, first, issue, addresses, counts):
+    def load_engram_hot_wave(self, card, first, issue, addresses, counts, **layer_meta):
         cold, moves = engram_partition(addresses,self.engram_hot_rows)
         levels = len(self.engram_hot_rows).bit_length()
-        meta = dict(query_first=first)
+        meta = dict(query_first=first,**layer_meta)
         looked_up = self.stage(card,'engram.hot_directory',[issue],0,0,cores=AUX,
                                per_core=[(n*levels*4,n*levels*8) for n in counts],
                                output_bytes=0,directory_levels=levels,**meta)
@@ -1061,8 +1171,13 @@ class NoHBMWorkload(AttentionMoEOverlapWorkload):
                          pages,[looked_up],'engram.lookup',**meta))
         done = self.s.join('engram.mixed_rows_ready',parts)
         self.engram_hot_waves.append(dict(card=card,query_first=first,hot_rows=sum(moves.values()),
-            cold_rows=len(cold),cold_pages=pages,directory_tick=looked_up.end,sram_ready_tick=done.end))
+            cold_rows=len(cold),cold_pages=pages,directory_tick=looked_up.end,sram_ready_tick=done.end,**layer_meta))
         return done
 
     def prefetch_engram_data(self, card, dep, q):
+        if card not in self.engram_data:
+            # The complete step also projects Engram for target layer 14.
+            # Its input token IDs are known by the preceding target layer.
+            consumer = self.s.context.get('engram_consumer_layer', 1)
+            self.issue_engram(card,dep,q,consumer_layer=consumer)
         return self.engram_data.pop(card)

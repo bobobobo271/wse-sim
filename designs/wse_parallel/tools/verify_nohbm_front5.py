@@ -105,8 +105,18 @@ def verify(run, baseline, *, layers=5):
                   for row in allocations if row['tensor']=='expert_up_decoded_panel_cache'}
         assert cached and cached == memory['up_decoded_panel_cache']
         assert set(map(int,cached)) <= set(MAIN[:112])
+        packed = hardware.get('expert_mx_profile',{}).get('operand_format')=='packed_e2m1_n8'
         for op in ('expert.up.panel_cache_write','expert.up.cached_panel_read'):
-            assert summary['workload_ledger'][op]['logical_bytes'] > 0
+            used = summary['workload_ledger'].get(op,{}).get('logical_bytes',0)
+            if packed:
+                assert used == 0, op
+            else:
+                assert used > 0, op
+    if hardware.get('expert_mx_profile',{}).get('gate_up_shared_a'):
+        ledger = summary['workload_ledger']
+        assert ledger['expert.gate_up.packed_a_fill']['logical_bytes'] > 0
+        assert ledger['expert.gate.panel_packed_read']['logical_bytes'] > 0
+        assert ledger['expert.up.panel_packed_read']['logical_bytes'] > 0
     if hardware.get('nohbm_expert_activation_multicast'):
         elements = summary['pipeline']['contribution_rows']*2304
         assert summary['workload_ledger']['expert.swiglu']['FLOPs'] == elements*18
@@ -160,6 +170,17 @@ def verify(run, baseline, *, layers=5):
         layout = memory['l2_ssd_prefix_restore']
         assert layout['rows']==cold_prefix and layout['prefix_bytes']==cold_prefix*288
         assert layout['issue_layer']==hardware['nohbm_l2_restore_layer']
+        after = hardware.get('nohbm_l2_restore_after_engram_waves')
+        if after is not None:
+            request_orders = defaultdict(list)
+            for row in host_requests:
+                request_orders[row['card']].append(row)
+            for order in request_orders.values():
+                first = next(i for i,row in enumerate(order) if row['op']=='kv.l2_prefix_restore')
+                last = max(i for i,row in enumerate(order) if row['op']=='kv.l2_prefix_restore')
+                assert all(row['op']=='kv.l2_prefix_restore' for row in order[first:last+1])
+                assert all(row['query_first']//32 < after for row in order[:first])
+                assert all(row['query_first']//32 >= after for row in order[last+1:])
         by_card = defaultdict(list)
         for row in restores:
             by_card[row['card']].append(row)
@@ -175,6 +196,9 @@ def verify(run, baseline, *, layers=5):
                 start_byte, end_byte = position*288,(position+count)*288
                 expected_pages = (end_byte+PAGE-1)//PAGE-start_byte//PAGE
                 assert row['pages']==expected_pages and row['physical_bytes']==PAGE*expected_pages
+                pages_per_io = hardware.get('nohbm_l2_restore_pages_per_io',1)
+                assert row.get('ssd_pages_per_io',1)==pages_per_io
+                assert row.get('ssd_commands',row['pages'])==(expected_pages+pages_per_io-1)//pages_per_io
                 position += count
                 assert 0 <= row['issue_tick'] < row['ssd_end_tick'] < row['h2d_end_tick'] < row['sram_ready_tick']
             assert position==cold_prefix
@@ -420,8 +444,15 @@ def verify(run, baseline, *, layers=5):
         # Four replicas. Per request, the first lane consumes all 128 old
         # rows and the second consumes 126. Each die has two head groups.
         appended = 64*layers*256*4*528
-        assert backing['die_swa_read_bytes'] == 64*layers*64*4*128*528 + appended
-        assert backing['die_swa_destination_write_bytes'] == 64*layers*64*8*(128+126)*528 + appended
+        requests = 64*layers*64
+        if hardware.get('nohbm_die_expand_swa'):
+            assert backing['die_swa_read_bytes'] == appended
+            assert backing['die_swa_destination_write_bytes'] == appended
+            assert backing['swa_expanded_read_bytes'] == requests*4*128*1024
+            assert backing['swa_expanded_destination_write_bytes'] == requests*4*(128+2*126)*1024
+        else:
+            assert backing['die_swa_read_bytes'] == requests*4*128*528 + appended
+            assert backing['die_swa_destination_write_bytes'] == requests*8*(128+126)*528 + appended
 
     capture = run/'front5_resource_capture'
     manifest = json.loads((capture/'manifest.json').read_text())
@@ -432,6 +463,11 @@ def verify(run, baseline, *, layers=5):
     assert not any('/HBM/' in path or path.endswith('/MEM') for path in paths)
     busy = defaultdict(list)
     bytes_by_host = Counter()
+    replica_write_bytes = Counter()
+    last_replica_write = 0
+    first_replica_read = None
+    last_residual_event = -1
+    first_restore_copy = None
     return_bytes = defaultdict(Counter)
     compressed_bytes = Counter()
     selected_fill_reads = Counter()
@@ -464,6 +500,20 @@ def verify(run, baseline, *, layers=5):
                 assert all(dep < event for dep in dependencies) if event >= 0 else True
                 suffix = paths[track].rsplit('/', 1)[-1]
                 name = ops[op].removesuffix('.engram_alias')
+                if cold_prefix:
+                    if name=='kv.l2_prefix_restore_replicas.sram_write':
+                        assert suffix=='SRAM'
+                        die = int(paths[track].split('/Die ')[1].split('/')[0])
+                        assert die in (1,2,3)
+                        replica_write_bytes[die] += nbytes
+                        last_replica_write = max(last_replica_write,end)
+                    if name=='attention.packed_kv_replica_gather.sram_read':
+                        first_replica_read = ready if first_replica_read is None else min(ready,first_replica_read)
+                    if hardware.get('nohbm_l2_restore_defer_replicas') and layer==0:
+                        if name=='mHC.ffn_post.writeback':
+                            last_residual_event = max(last_residual_event,event)
+                        if name=='kv.l2_prefix_restore_replicas.sram_read' and first_restore_copy is None:
+                            first_restore_copy = event
                 if alias_release is not None and name=='engram.gate_norm_residual.read':
                     assert layer==1
                     last_engram_read = max(last_engram_read,end)
@@ -482,6 +532,7 @@ def verify(run, baseline, *, layers=5):
                             'moe.return_local_spool', 'moe.return_packed_commit.', 'moe.return_mxfp8_unpack.')):
                         return_bytes[layer][op_name] += nbytes
                 if name in ('index.die_candidate_exchange.noc', 'attention.swa_die_common.noc',
+                               'attention.swa_die_expanded_common.noc','attention.swa_die_expanded_leading.noc',
                                'attention.swa_die_leading.noc','attention.wo_b_die_partner.noc',
                                'attention.packed_kv_replica_gather.noc','attention.packed_kv_replica_fanout.noc',
                                'attention.wo_b_output_to_owner.noc','expert.local_intermediate_multicast.noc',
@@ -490,8 +541,8 @@ def verify(run, baseline, *, layers=5):
                 if hardware.get('nohbm_l2_query_pipeline') and ops[op] in (
                         'attention.packed_kv_replica_gather.sram_read',
                         'attention.packed_kv_replica_gather.sram_write'):
-                    assert layer==2 and suffix=='SRAM' and nbytes==512*288
-                    l2_query_gathers[ops[op]] += 1
+                    assert layer==2 and suffix=='SRAM' and nbytes==hardware.get('nohbm_l2_gather_rows',512)*288
+                    l2_query_gathers[ops[op]] += nbytes
                 if (hardware.get('nohbm_l2_retained_in_place')
                         and ops[op]=='attention.packed_kv_replica_fanout.sram_write'):
                     assert layer==2 and suffix=='SRAM' and nbytes==512*288
@@ -552,6 +603,11 @@ def verify(run, baseline, *, layers=5):
     h2d_restore = sum(r['payload_bytes'] for r in restores if r['card']==0)
     assert bytes_by_host['SSD'] == sum(pages_by_batch[0])*PAGE+disk_restore
     assert bytes_by_host['H2D'] == sum(cold_rows[0,first] for first in range(0,256,32))*ENGRAM_ROW_BYTES+h2d_restore
+    if cold_prefix:
+        assert replica_write_bytes == {die:h2d_restore for die in (1,2,3)}
+        assert 0 < last_replica_write <= first_replica_read
+        if hardware.get('nohbm_l2_restore_defer_replicas'):
+            assert 0 <= last_residual_event < first_restore_copy
     if omitted_body and layers >= 3:
         # An index-key shard already on its destination bank uses only a
         # local store. The network path reads only the remote source shards.
@@ -658,8 +714,8 @@ def verify(run, baseline, *, layers=5):
             assert selected_reuse_bytes[layer,'attention.packed_kv_read_die.sram_write'] == copies*packed_bytes
     if hardware.get('nohbm_l2_query_pipeline'):
         assert l2_query_gathers == {
-            'attention.packed_kv_replica_gather.sram_read':4*256,
-            'attention.packed_kv_replica_gather.sram_write':4*256,
+            'attention.packed_kv_replica_gather.sram_read':4*256*512*288,
+            'attention.packed_kv_replica_gather.sram_write':4*256*512*288,
         }
     if hardware.get('nohbm_l2_share_expansion'):
         copied = hardware['nohbm_expanded_kv_waves']*32*512*1024*4
@@ -669,15 +725,20 @@ def verify(run, baseline, *, layers=5):
         assert 0 < last_engram_read <= alias_release
         assert alias_filled == 32*8*512*1024
     if hardware.get('nohbm_l2_retained_in_place'):
-        assert sum(l2_fanout_writes.values()) == backing['l2_replica_fanout_destination_write_bytes']//64
+        assert sum(l2_fanout_writes.values()) == backing.get('l2_replica_fanout_destination_write_bytes',0)//64
         odd = set(core for group in GROUPS[1::2] for core in group)
         odd_writes = sum(size for core,size in l2_fanout_writes.items() if core in odd)
         assert odd_writes == (4*expanded//64 if hardware.get('nohbm_l2_direct_owner_gather') else 0)
-    return dict(passed=True, summary_sha256=digest, sram_bytes=total,
+    result = dict(passed=True, summary_sha256=digest, sram_bytes=total,
                 max_core_bytes=max(r['total'] for r in memory['per_core']),
                 allocations=dict(accounted), checked_resource_tracks=len(busy),
                 captured_events=sum(manifest['layer_events']), hbm_events=0,
                 card0_host_bytes=dict(bytes_by_host), uniform_aggregate_sram_Bps=hardware['sram_Bps_per_core']*CORE_COUNT)
+    if cold_prefix:
+        result['card0_cold_prefix'] = dict(
+            replica_write_bytes=dict(replica_write_bytes),last_replica_write_tick=last_replica_write,
+            first_gather_ready_tick=first_replica_read)
+    return result
 
 
 def main():

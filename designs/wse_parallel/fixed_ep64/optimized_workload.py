@@ -191,6 +191,20 @@ class OptimizedWorkload(WeightCacheMixin, GemmPipelineMixin, BaseWorkload):
                           kv_formats=[(kv*512,swa*512) for kv,swa in zip(selected,swa_rows)]
                           if 'ssm_vector' in self.h else None,converted_dtype='bf16',**meta)
 
+    def attention_scores(self, card, cores, active, positions, deps, **meta):
+        padded = math.ceil(positions/64)*64
+        work = 2*8*512*padded
+        traffic = positions*512*2+8*512*2+8*positions*4
+        return self.stage(card,'attention.qk',deps,0,0,unit='Cube',dtype='bf16',cores=cores,
+                          per_core=[(work,traffic) if yes else (0,0) for yes in active],
+                          outputs=[8*positions*4 if yes else 0 for yes in active],
+                          shape=[8,positions,512],**meta)
+
+    def current_attention_kv(self, card, cores, parts, row_counts, visible):
+        return self.s.tree([(router(card,source),router(card,cores[p['lane']]),row_counts[p['lane']]*66)
+                            for p in parts for source in GROUPS[0][:8]],
+                           [visible],'attention.current_kv_rows')
+
     def index_source_layout(self, layer):
         ratio = self.m['compress_ratios'][layer]
         positions = 131072//ratio
@@ -294,7 +308,11 @@ class OptimizedWorkload(WeightCacheMixin, GemmPipelineMixin, BaseWorkload):
                 packed_base = offset+fields['kv_packed']['offset']
                 widened_base = offset+fields['kv_bf16']['offset']
                 history_capacity = self.attention_layout['max_queries_per_lane']*128
-                if die_swa:
+                expanded_swa = die_swa and self.h.get('nohbm_die_expand_swa')
+                if expanded_swa:
+                    history_delivery,history_visible = self.expand_die_swa_history(
+                        card,first,layer,reuse_layout,acquired,widened_base)
+                elif die_swa:
                     history_delivery = self.die_swa_history(
                         card, first, layer, reuse_layout, acquired, staging_offset_bytes=packed_base)
                 else:
@@ -302,10 +320,11 @@ class OptimizedWorkload(WeightCacheMixin, GemmPipelineMixin, BaseWorkload):
                         card,[(cores[lane],count*528) for lane,count in old_rows.items()],[acquired],
                         'attention.swa_history_prefetch',group_id=g,staging_offset_bytes=packed_base)
                         for g,cores in enumerate(GROUPS)]
-                history_visible = [self.unpack_attention_kv(
-                    card,cores,[0]*16,[old_rows.get(i,0) for i in range(16)],[history_delivery[g]],
-                    kv_scope='swa_history',staging_output_offset_bytes=widened_base)
-                    for g,cores in enumerate(GROUPS)]
+                if not expanded_swa:
+                    history_visible = [self.unpack_attention_kv(
+                        card,cores,[0]*16,[old_rows.get(i,0) for i in range(16)],[history_delivery[g]],
+                        kv_scope='swa_history',staging_output_offset_bytes=widened_base)
+                        for g,cores in enumerate(GROUPS)]
                 if (die_swa and layer in (3,4) and self.h.get('nohbm_early_selected_kv')
                         and first//32 in self.packed_selection_slots):
                     current_capacity = self.attention_layout['max_queries_per_lane']*4
@@ -358,6 +377,20 @@ class OptimizedWorkload(WeightCacheMixin, GemmPipelineMixin, BaseWorkload):
                 qa = self.collective(card,qa,rows*1280*2,'attention.q_a_allgather',MAIN)
             kv=self.gemm(card,'attention.kv',f'{layer}.kv',rows,[pre])
             kv=self.stage(card,'attention.kv_norm_rope_quant',[kv],rows*512*14,rows*512*8,cores=GROUPS[0])
+            early_current = None
+            if layer==2 and not draft and self.h.get('nohbm_l2_early_current_kv'):
+                assert prefetch_swa and self.selected_kv_cache and first//32 not in self.packed_selection_slots
+                # This span belongs to the live attention bank. The L2 gather
+                # writes the preceding packed span after the index is ready.
+                current_start = packed_base+history_capacity*528+max(local_rows.values())*SELECTED_ROWS*288
+                assert current_start+max(fresh_rows.values())*528 <= packed_base+fields['kv_packed']['bytes']
+                early_current = []
+                for cores in GROUPS:
+                    current = self.current_attention_kv(card,cores,parts,fresh_rows,kv)
+                    early_current.append(self.unpack_attention_kv(
+                        card,cores,[0]*16,[fresh_rows.get(i,0) for i in range(16)],[current],
+                        kv_scope='current_before_l2_index',staging_input_offset_bytes=current_start,
+                        staging_output_offset_bytes=widened_base+history_capacity*1024))
             if not draft and layer in (2,8,14,20):
                 if compression_split_enabled(self.h,self.m,layer):
                     comp,gate=split_compression_projections(self,card,layer,rows,pre)
@@ -475,7 +508,8 @@ class OptimizedWorkload(WeightCacheMixin, GemmPipelineMixin, BaseWorkload):
                     chosen=self.stage(card,'index.candidate_merge_topk',[merge],rows*128*512*12,size,cores=merge_cores)
                 self.state[card,'index',first]=chosen
             selected=512 if ratio else 0
-            cache = self.selected_kv_cache if prefetch_swa and selected else None
+            cache = self.selected_kv_cache if prefetch_swa and selected and (
+                not self.h.get('no_hbm') or layer<8) else None
             version = cache.version(self.iteration,layer,first) if cache else None
             slots = {}
             if version:
@@ -554,8 +588,8 @@ class OptimizedWorkload(WeightCacheMixin, GemmPipelineMixin, BaseWorkload):
                 current_rows = fresh_rows if reuse_swa else {i:n*(3 if draft else 4) for i,n in local_rows.items()}
                 swa_rows = {i:old_rows[i]+current_rows[i] for i in local_rows} if reuse_swa else {
                     i:128*n+current_rows[i] for i,n in local_rows.items()}
-                current=s.tree([(router(card,GROUPS[0][a]),router(card,cores[p['lane']]),current_rows[p['lane']]*66)
-                                for p in parts for a in range(8)],[kv],'attention.current_kv_rows')
+                current = (None if early_current is not None else
+                           self.current_attention_kv(card,cores,parts,current_rows,kv))
                 ordered_selected = [local_rows.get(i,0)*selected for i in range(16)]
                 cached = None
                 split_delivery = layer==2 and self.h.get('nohbm_l2_query_pipeline') and selected>0
@@ -565,7 +599,7 @@ class OptimizedWorkload(WeightCacheMixin, GemmPipelineMixin, BaseWorkload):
                     engram = cache.wait_for_engram(card,layer,first)
                     prior_reader.extend(engram)
                     alias = dict(selected_kv_engram_alias=True) if engram else {}
-                    on_sram = self.unpack_attention_kv(
+                    on_sram = early_current[g] if early_current is not None else self.unpack_attention_kv(
                         card,cores,[0]*16,[current_rows.get(i,0) for i in range(16)],[current],
                         kv_scope='current_for_selected_cache',
                         staging_output_offset_bytes=widened_base+history_capacity*1024)
@@ -641,6 +675,24 @@ class OptimizedWorkload(WeightCacheMixin, GemmPipelineMixin, BaseWorkload):
                     active=[local_rows.get(i,0)>local_query for i in range(16)]
                     s.context['attention_local_query']=local_query
                     cache_meta = {}
+                    split_scores = cached and layer==2 and self.h.get('nohbm_l2_split_qk')
+                    score_inputs = {}
+                    if split_scores:
+                        # Both spans fill disjoint columns of the same FP32 score
+                        # tensor. There is still one softmax across all positions.
+                        swa_positions = pos-selected
+                        score_stride = math.ceil(pos/64)*64*4
+                        score_base = (offset+fields['scores_fp32']['offset']
+                                      +local_query*8*score_stride)
+                        assert (local_query+1)*8*score_stride <= fields['scores_fp32']['bytes']
+                        score_inputs = dict(staging_input_offset_bytes=score_base,
+                                            score_head_stride_bytes=score_stride)
+                        swa_scores = self.attention_scores(
+                            card,cores,active,swa_positions,[query,history_visible[g],on_sram],
+                            qk_position_first=0,qk_position_count=swa_positions,
+                            swa_history_offset_bytes=widened_base,
+                            swa_current_offset_bytes=widened_base+history_capacity*1024,
+                            staging_output_offset_bytes=score_base,score_head_stride_bytes=score_stride)
                     if cached:
                         # The first 128 positions live in the SWA workspace.
                         # Place the four current verification positions just
@@ -669,14 +721,21 @@ class OptimizedWorkload(WeightCacheMixin, GemmPipelineMixin, BaseWorkload):
                     elif early_selected is not None and reuse_queries:
                         dq = s.join('attention.swa_and_selected_visible',
                                     [history_visible[g],early_selected[g][local_query],current_visible])
-                    qkparts=[(2*8*512*(math.ceil(pos/64)*64),pos*512*2+8*512*2+8*pos*4) if yes else (0,0) for yes in active]
-                    qk=self.stage(card,'attention.qk',[query,dq] if prefetch_swa else [query,dq,swa],
-                                  0,0,unit='Cube',dtype='bf16',cores=cores,per_core=qkparts,
-                                  outputs=[8*pos*4 if yes else 0 for yes in active],shape=[8,pos,512],
-                                  **cache_meta)
-                    soft=self.stage(card,'attention.softmax',[qk],0,0,cores=cores,
-                                    per_core=[(8*pos*12,8*pos*4) if yes else (0,0) for yes in active],outputs=[8*pos*2 if yes else 0 for yes in active])
-                    av=self.stage(card,'attention.av',[soft],0,0,unit='Cube',dtype='bf16',cores=cores,
+                    if split_scores:
+                        selected_scores = self.attention_scores(
+                            card,cores,active,selected,[query,cached.visible[local_query]],
+                            qk_position_first=swa_positions,qk_position_count=selected,
+                            staging_output_offset_bytes=score_base+swa_positions*4,
+                            score_head_stride_bytes=score_stride,**cache_meta)
+                        scores = [swa_scores,selected_scores]
+                    else:
+                        scores = [self.attention_scores(card,cores,active,pos,
+                                  [query,dq] if prefetch_swa else [query,dq,swa],**cache_meta)]
+                    soft=self.stage(card,'attention.softmax',scores,0,0,cores=cores,
+                                    per_core=[(8*pos*12,8*pos*4) if yes else (0,0) for yes in active],
+                                    outputs=[8*pos*2 if yes else 0 for yes in active],**score_inputs)
+                    av=self.stage(card,'attention.av',[soft,dq] if split_scores else [soft],0,0,
+                                  unit='Cube',dtype='bf16',cores=cores,
                                   per_core=[(2*8*512*(math.ceil(pos/128)*128),pos*512*2+8*pos*2+8*512*4) if yes else (0,0) for yes in active],
                                   outputs=[8*512*4 if yes else 0 for yes in active],shape=[8,512,pos],
                                   **cache_meta)

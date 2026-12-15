@@ -75,7 +75,7 @@ def render(run, templates, *, hide_pe=False):
     no_hbm = summary['hardware'].get('no_hbm', False)
     heading = '完整一步 __STEP_MS__ ms' if full_step else 'Matmul 分块 · 前五层 __STEP_MS__ ms'
     if no_hbm:
-        heading = '无 HBM · 前五层 __STEP_MS__ ms'
+        heading = '无 HBM · 整步 __STEP_MS__ ms' if full_step else '无 HBM · 前五层 __STEP_MS__ ms'
     zero = '以完整 Decode 步的开始为零点' if full_step else '以主干第 0 层运行开始为零点'
     phase = runpy.run_path(str(templates/'render_front5_timeline.py'))['PAGE']
     phase = (phase.replace('完整一步 __STEP_MS__ ms',heading)
@@ -102,21 +102,29 @@ def render(run, templates, *, hide_pe=False):
     if not full_step:
         hw = hw.replace('时间零点为完整 Decode 开始','时间零点为主干第 0 层运行开始')
     if no_hbm:
-        meta['ssd_requests'] = {str(row['query_first']): row for row in summary['no_hbm']['host_requests']
-                                if row['card'] == 0}
+        host_requests = [row for row in summary['no_hbm']['host_requests']
+                         if row['card']==0 and row.get('engram_layer',1)==1]
+        meta['ssd_requests'] = {str(row['query_first']): row for row in host_requests
+                                if row['op'] == 'engram.lookup'}
+        meta['kv_restores'] = [row for row in host_requests if row['op'] == 'kv.l2_prefix_restore']
         meta['engram_hot_waves'] = [row for row in summary['no_hbm'].get('engram_hot_waves',())
-                                    if row['card'] == 0]
+                                    if row['card']==0 and row.get('engram_layer',1)==1]
         hw = (hw.replace("const types = ['Cube','Vec','SRAM','MEM','HBM','NoC','Interdie','Interconnect'];",
                          "Object.assign(colors, {SSD:'#bf473c', Gather:'#986b28', H2D:'#4566bb'});\n"
                          "const types = ['Cube','Vec','SRAM','SSD','Gather','H2D','NoC','Interdie','Interconnect'];")
                 .replace("new Set(['Card 0'])", "new Set(['Card 0','Card 0/Host'])")
                 .replace('· 硬件泳道', '· 无 HBM · 硬件泳道'))
+        kv_details = '''
+<details>
+  <summary>Card 0 · L2 冷 KV 前缀恢复</summary>
+  <div id="kv-restores"></div>
+</details>''' if meta['kv_restores'] else ''
         hw = hw.replace('<div class="legend" id="legend"></div>', '''
 <div class="legend" id="legend"></div>
 <details>
   <summary>Card 0 · Engram 查表搬运批次</summary>
   <div id="ssd-requests"></div>
-</details>''')
+</details>'''+kv_details)
         hw = hw.replace("const scroll = $('scroll')", '''
 const ssd = $('ssd-requests');
 for (const wave of meta.engram_hot_waves.length ? meta.engram_hot_waves : Object.values(meta.ssd_requests)) {
@@ -130,6 +138,15 @@ for (const wave of meta.engram_hot_waves.length ? meta.engram_hot_waves : Object
   row.textContent = '查询 ' + wave.query_first + '–' + (wave.query_first + 31) + hits + disk +
     ' · SRAM 就绪 ' + (wave.sram_ready_tick / 66000000).toFixed(6) + ' ms';
   ssd.append(row);
+}
+for (const request of meta.kv_restores) {
+  const row = document.createElement('p');
+  const first = request.history_row_first;
+  row.textContent = 'L' + request.issue_layer + ' 发起 · 历史行 ' + first + '–' +
+    (first + request.history_row_count - 1) + ' · ' + request.pages + ' 页 · SSD ' +
+    request.physical_bytes.toLocaleString() + ' B · H2D ' + request.payload_bytes.toLocaleString() +
+    ' B · 首个裸片 SRAM 就绪 ' + (request.sram_ready_tick / 66000000).toFixed(6) + ' ms';
+  $('kv-restores').append(row);
 }
 const scroll = $('scroll')''')
     hw = (hw

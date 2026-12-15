@@ -154,7 +154,13 @@ def run(reference, case, output, capture_card0=False, ssm_vector=None, combine_t
         nohbm_wo_b_l2_die_k=False, nohbm_l2_retained_in_place=False, nohbm_l2_share_expansion_rows=512,
         nohbm_expert_a_prefetch=False, nohbm_expert_down_m16_tail=False,
         nohbm_prefetch_shared_combine=False, nohbm_per_core_weight_staging=False,
-        nohbm_kv_reuse_engram_sram=False):
+        nohbm_kv_reuse_engram_sram=False, nohbm_l2_split_qk=False, nohbm_l2_early_current_kv=False,
+        nohbm_l2_gather_rows=512, nohbm_die_expand_swa=False, nohbm_index_topk_per_die=False,
+        nohbm_l2_restore_chunk_rows=4096, nohbm_l2_restore_after_engram_waves=None,
+        nohbm_l2_restore_pages_per_io=1, tail_capture_cards=(), nohbm_l2_restore_defer_replicas=False):
+    if tail_capture_cards and (not capture_card0 or full_step or len(tail_capture_cards) != num_layers
+                               or any(not 0 <= card < 64 for card in tail_capture_cards)):
+        raise ValueError('tail capture needs one card per layer in addition to the normal capture')
     raw = reference.read_bytes()
     frozen = json.loads(raw)
     h = frozen['hardware']
@@ -202,8 +208,8 @@ def run(reference, case, output, capture_card0=False, ssm_vector=None, combine_t
     if expert_decoded_panels:
         h['expert_decoded_panels']=True
     if nohbm_expert_activation_multicast and (no_hbm is None or case!='matmul'
-            or not expert_decoded_panels or expert_mx_profile is not None):
-        raise ValueError('expert activation multicast requires no HBM and the decoded BF16 panel path')
+            or not expert_decoded_panels):
+        raise ValueError('expert activation multicast requires no HBM and decoded-panel staging')
     if nohbm_expert_a_prefetch and (no_hbm is None or case!='matmul' or expert_mx_profile is not None):
         raise ValueError('expert activation panel prefetch requires the no-HBM BF16 panel path')
     if expert_up_panel_cache:
@@ -600,6 +606,9 @@ def run(reference, case, output, capture_card0=False, ssm_vector=None, combine_t
             raise ValueError('unsupported expert MX profile')
         h['expert_mx_ops'] = expert_mx_ops
         h['expert_mx_profile'] = dict(mx,sha256=hashlib.sha256(mx_bytes).hexdigest())
+        if no_hbm is not None and (mx.get('operand_format')!='packed_e2m1_n8'
+                or mx['accumulator']!='cube_cell_fp32' or not nohbm_expert_inbox):
+            raise ValueError('no-HBM native expert MX requires packed FP4, Cube accumulation and local inboxes')
     model = json.loads((ROOT/'configs/comparison/model.json').read_text())
     if nohbm_expert_inbox and (no_hbm is None or not moe_receiver_append or moe_dispatch_pair_store_hbm):
         raise ValueError('local expert inbox requires no HBM and individual receiver append commits')
@@ -646,15 +655,15 @@ def run(reference, case, output, capture_card0=False, ssm_vector=None, combine_t
         raise ValueError('early selected-KV unpack needs the packed die-local cache and SWA banks')
     if nohbm_read_retained_kv_in_place and not nohbm_early_selected_kv:
         raise ValueError('in-place retained KV reads require early selected-KV unpack')
-    if nohbm_reused_kv_query_pipeline and (not nohbm_early_selected_kv or full_step or num_layers not in (4,5)):
+    if nohbm_reused_kv_query_pipeline and (not nohbm_early_selected_kv or num_layers not in (4,5)):
         raise ValueError('query-wise KV reuse requires the no-HBM early selected KV path and layers 3–4')
-    if nohbm_engram_project_before_returns and (no_hbm is None or full_step or num_layers<2
+    if nohbm_engram_project_before_returns and (no_hbm is None or num_layers<2
             or not (engram_prefetch and engram_wave_handoff and nohbm_engram_projection_sram)
             or engram_lookup_before_returns or engram_lookup_before_dispatch):
         raise ValueError('early Engram projection requires dedicated SRAM and the target-wave handoff')
     if nohbm_l2_body_replicas_only and (not nohbm_replicate_l2_kv or full_step or num_layers>5):
         raise ValueError('replica-only L2 body storage requires four die replicas and a front-five run')
-    if nohbm_l2_query_pipeline and (no_hbm is None or full_step or not 3<=num_layers<=5
+    if nohbm_l2_query_pipeline and (no_hbm is None or not 3<=num_layers<=5
             or not (nohbm_replicate_l2_kv and nohbm_die_selected_kv and nohbm_die_swa
                     and attention_stream_kv_queries and index_full_scan_two_banks)):
         raise ValueError('L2 query pipeline requires the no-HBM replicated KV and banked per-query attention path')
@@ -662,12 +671,20 @@ def run(reference, case, output, capture_card0=False, ssm_vector=None, combine_t
         raise ValueError('L2 direct owner gather requires the per-query pipeline and compact expanded KV')
     if nohbm_l2_retained_in_place and not (nohbm_l2_query_pipeline and nohbm_compact_expanded_kv):
         raise ValueError('in-place L2 retained KV reads require compact per-query KV')
+    if nohbm_l2_split_qk and not (nohbm_l2_query_pipeline and nohbm_expanded_kv_waves):
+        raise ValueError('split L2 QK requires the per-query pipeline and expanded KV')
+    if nohbm_l2_early_current_kv and not (nohbm_kv_reuse_engram_sram and nohbm_l2_share_expansion):
+        raise ValueError('early L2 current KV requires all eight expanded KV waves and shared expansion')
     if nohbm_l2_share_expansion and (not (nohbm_l2_query_pipeline and nohbm_compact_expanded_kv
             and nohbm_expanded_kv_waves) or nohbm_l2_direct_owner_gather):
         raise ValueError('L2 shared expansion requires compact per-query KV and chooses its own packed owner')
     if nohbm_l2_share_expansion_rows not in (16,32,64,128,256,512) or (
             nohbm_l2_share_expansion_rows!=512 and not nohbm_l2_share_expansion):
         raise ValueError('L2 shared expansion chunks require a supported row count with shared expansion')
+    if nohbm_l2_gather_rows not in (32,64,128,256,512) or (nohbm_l2_gather_rows!=512 and not (
+            nohbm_kv_reuse_engram_sram and nohbm_l2_share_expansion
+            and nohbm_l2_gather_rows%nohbm_l2_share_expansion_rows==0)):
+        raise ValueError('L2 segmented gathers require eight expanded waves and aligned expansion chunks')
     if nohbm_weight_staging_bytes is not None and (no_hbm is None or not 0<=nohbm_weight_staging_bytes<=2_000_000):
         raise ValueError('relocated weight staging requires no HBM and a budget between 0 and 2000000 bytes')
     if nohbm_per_core_weight_staging and no_hbm is None:
@@ -676,6 +693,18 @@ def run(reference, case, output, capture_card0=False, ssm_vector=None, combine_t
             or not 0 < nohbm_l2_cold_prefix_rows <= 63_488 or nohbm_l2_cold_prefix_rows%16
             or nohbm_l2_restore_layer not in (0,1,2)):
         raise ValueError('L2 cold prefix restore needs replica-only history and aligned immutable rows within L0–L2')
+    if nohbm_l2_restore_chunk_rows not in (512,1024,2048,4096,8192) or (
+            nohbm_l2_restore_chunk_rows!=4096 and not nohbm_l2_cold_prefix_rows):
+        raise ValueError('L2 restore chunks require a cold prefix and whole SSD pages per full chunk')
+    if nohbm_l2_restore_after_engram_waves is not None and not (
+            nohbm_l2_cold_prefix_rows and nohbm_l2_restore_layer==0
+            and 0<=nohbm_l2_restore_after_engram_waves<8):
+        raise ValueError('Engram/restore admission ordering requires L0 cold-prefix restore')
+    if nohbm_l2_restore_pages_per_io not in (1,2,4,8,16,32) or (
+            nohbm_l2_restore_pages_per_io!=1 and not nohbm_l2_cold_prefix_rows):
+        raise ValueError('coalesced SSD commands require a contiguous L2 cold prefix')
+    if nohbm_l2_restore_defer_replicas and not (nohbm_l2_cold_prefix_rows and nohbm_l2_restore_layer==0):
+        raise ValueError('deferred replica reservation requires L0 cold-prefix restore')
     if nohbm_archive_inactive_kv and (no_hbm is None or full_step or num_layers!=5):
         raise ValueError('inactive KV archive placement requires the no-HBM five-layer window')
     if nohbm_direct_dispatch_window_rows and (no_hbm is None or not (
@@ -705,6 +734,9 @@ def run(reference, case, output, capture_card0=False, ssm_vector=None, combine_t
         raise ValueError('early score exchange requires no HBM, split scoring and direct implicit index reads')
     if nohbm_index_incremental_topk and not nohbm_index_early_exchange:
         raise ValueError('incremental index Top-K requires early score exchange')
+    if nohbm_index_topk_per_die and (no_hbm is None or not nohbm_index_early_exchange
+            or not (nohbm_direct_index or nohbm_direct_attention_reductions) or nohbm_index_incremental_topk):
+        raise ValueError('per-die Top-K requires direct early score exchange and one pass per die')
     if nohbm_direct_attention_reductions and (no_hbm is None or
             not attention_owner_projection or not index_hierarchical_topk):
         raise ValueError('direct attention reductions require no HBM, owner projection and hierarchical top-K')
@@ -712,7 +744,7 @@ def run(reference, case, output, capture_card0=False, ssm_vector=None, combine_t
         raise ValueError('coalesced output exchange requires no HBM and owner projection')
     if nohbm_die_output_reduce and not nohbm_coalesced_output:
         raise ValueError('die output reduction requires the coalesced owner output exchange')
-    if nohbm_wo_b_l2_die_k and (no_hbm is None or num_layers<3 or full_step or not (
+    if nohbm_wo_b_l2_die_k and (no_hbm is None or num_layers<3 or not (
             attention_wo_b_split_k and attention_owner_projection and nohbm_coalesced_output)
             or nohbm_die_output_reduce or 2 in nohbm_wo_b_column_shards):
         raise ValueError('L2 die-local K requires the coalesced owner exchange and exclusive L2 projection placement')
@@ -736,6 +768,8 @@ def run(reference, case, output, capture_card0=False, ssm_vector=None, combine_t
         raise ValueError('shared combine prefetch requires the no-HBM layer handoff and one shared copy')
     if nohbm_die_swa and (no_hbm is None or not swa_verify_reuse):
         raise ValueError('die-local SWA requires no HBM and four-position verification reuse')
+    if nohbm_die_expand_swa and not nohbm_die_swa:
+        raise ValueError('owner-side SWA expansion requires die-local SWA rings')
     if nohbm_engram_row_trace is not None and no_hbm is None:
         raise ValueError('Engram row addresses describe the no-HBM SSD path')
     if nohbm_engram_hot_rows is not None and nohbm_engram_row_trace is None:
@@ -743,9 +777,9 @@ def run(reference, case, output, capture_card0=False, ssm_vector=None, combine_t
     if no_hbm is not None:
         from fixed_ep64.nohbm import (CARD_SRAM, CARD_SRAM_RATE, CORE_COUNT, H2D, MXFP8_HIDDEN_ROW,
                                      NoHBMWorkload, engram_hot_rows, engram_page_counts)
-        if (full_step or not attention_moe_overlap or
+        if (not attention_moe_overlap or
                 not (engram_wave_handoff and swa_prefetch_history and index_prefetch_immutable)):
-            raise ValueError('no-HBM mode requires the fixed target front-five wave pipeline')
+            raise ValueError('no-HBM mode requires the fixed target wave pipeline')
         ssd_model = json.loads(no_hbm.read_text())
         required = ('read_iops', 'queue_depth', 'read_latency_us', 'read_Bps', 'gather_Bps')
         if any(type(ssd_model.get(key)) is not int or ssd_model[key] <= 0 for key in required):
@@ -772,6 +806,10 @@ def run(reference, case, output, capture_card0=False, ssm_vector=None, combine_t
             h['nohbm_replicate_l2_kv'] = True
         if nohbm_l2_query_pipeline:
             h['nohbm_l2_query_pipeline'] = True
+        if nohbm_l2_split_qk:
+            h['nohbm_l2_split_qk'] = True
+        if nohbm_l2_early_current_kv:
+            h['nohbm_l2_early_current_kv'] = True
         if nohbm_l2_direct_owner_gather:
             h['nohbm_l2_direct_owner_gather'] = True
         if nohbm_l2_retained_in_place:
@@ -779,6 +817,18 @@ def run(reference, case, output, capture_card0=False, ssm_vector=None, combine_t
         if nohbm_l2_share_expansion:
             h['nohbm_l2_share_expansion'] = True
             h['nohbm_l2_share_expansion_rows'] = nohbm_l2_share_expansion_rows
+        if nohbm_l2_gather_rows!=512:
+            h['nohbm_l2_gather_rows'] = nohbm_l2_gather_rows
+        if nohbm_l2_restore_chunk_rows!=4096:
+            h['nohbm_l2_restore_chunk_rows'] = nohbm_l2_restore_chunk_rows
+        if nohbm_l2_restore_after_engram_waves is not None:
+            h['nohbm_l2_restore_after_engram_waves'] = nohbm_l2_restore_after_engram_waves
+        if nohbm_l2_restore_pages_per_io!=1:
+            h['nohbm_l2_restore_pages_per_io'] = nohbm_l2_restore_pages_per_io
+        if nohbm_l2_restore_defer_replicas:
+            h['nohbm_l2_restore_defer_replicas'] = True
+        if nohbm_die_expand_swa:
+            h['nohbm_die_expand_swa'] = True
         if nohbm_weight_staging_bytes is not None:
             h['nohbm_weight_staging_bytes'] = nohbm_weight_staging_bytes
         if nohbm_per_core_weight_staging:
@@ -854,6 +904,8 @@ def run(reference, case, output, capture_card0=False, ssm_vector=None, combine_t
             h['nohbm_index_early_exchange'] = True
         if nohbm_index_incremental_topk:
             h['nohbm_index_incremental_topk'] = True
+        if nohbm_index_topk_per_die:
+            h['nohbm_index_topk_per_die'] = True
         if nohbm_index_query_multicast:
             h['nohbm_index_query_multicast'] = True
         if nohbm_index_return_disjoint:
@@ -894,6 +946,8 @@ def run(reference, case, output, capture_card0=False, ssm_vector=None, combine_t
         workload = AttentionMoEOverlapWorkload
     if no_hbm is not None:
         workload = NoHBMWorkload
+        if full_step:
+            h['nohbm_full_step'] = True
     w = workload(h,model,4096,capture_card0,'gap_backfill','expert_streaming')
     if no_hbm is not None:
         h.update(hbm_Bps_per_card=0, hbm_first_ticks=0, hbm_connection_model='absent')
@@ -911,19 +965,35 @@ def run(reference, case, output, capture_card0=False, ssm_vector=None, combine_t
     deps = [s.join('initial',[]) for _ in range(64)]
     s.context = {'iteration_id':1,'run_id':case}
     layers = []
+    tail_capture = None
     if capture_card0:
         capture = Card0Capture(output/'front5_resource_capture')
         s.sink = capture.record
         s.capture_filter = capture.accepts
+        if tail_capture_cards:
+            tail_capture = Card0Capture(output/'front5_tail_capture',tail_capture_cards)
+
+            def accepts(path, context, meta):
+                return capture.accepts(path,context,meta) or tail_capture.accepts(path,context,meta)
+
+            def record(event, scheduler):
+                capture.record(event,scheduler)
+                tail_capture.record(event,scheduler)
+
+            s.capture_filter = accepts
+            s.sink = record
     for layer in range(num_layers):
         if capture_card0:
             capture.start_layer(layer)
+        if tail_capture is not None:
+            tail_capture.start_layer(layer)
         s.advance_frontier(w.decode_layer_frontier(deps,layer))
         s.context['layer_id'] = layer
         if layer == 0 and no_hbm is not None:
             for c,d in enumerate(deps):
                 w.issue_engram(c,d,256)
-        if nohbm_l2_cold_prefix_rows and layer==nohbm_l2_restore_layer:
+        if (nohbm_l2_cold_prefix_rows and layer==nohbm_l2_restore_layer
+                and nohbm_l2_restore_after_engram_waves is None):
             for c,d in enumerate(deps):
                 w.issue_l2_prefix_restore(c,d)
         if layer == 0:
@@ -934,6 +1004,9 @@ def run(reference, case, output, capture_card0=False, ssm_vector=None, combine_t
         attn = [w.attention(c,d,layer,256,False) for c,d in enumerate(deps)]
         locality = route_locality(w,w.route_cursor)
         deps = w.moe(attn,256,False)
+        if layer==0 and nohbm_l2_restore_defer_replicas:
+            for card in range(64):
+                w.finish_l2_prefix_restore(card)
         assert w.pipeline_stats['contribution_rows']==(layer+1)*64*256*6
         layers.append(dict(layer=layer,end_tick=max(d.end for d in deps),events=s.count,routed_rows=locality,
                            panel=dict(w.panel_stats)))
@@ -941,6 +1014,8 @@ def run(reference, case, output, capture_card0=False, ssm_vector=None, combine_t
     assert max(s.free.values())<=layers[-1]['end_tick']
     if capture_card0:
         capture.close()
+    if tail_capture is not None:
+        tail_capture.close()
     result = dict(case=case,hardware=h,reference_sha256=hashlib.sha256(raw).hexdigest(),
                   scope=f'64 cards, B64 per owner, target layers 0–{num_layers-1} from cold state, no draft or warmup',
                   layers=layers,model_ticks=layers[-1]['end_tick'],host_seconds=time.perf_counter()-started,
@@ -1015,6 +1090,9 @@ def run(reference, case, output, capture_card0=False, ssm_vector=None, combine_t
     (output/'summary.json').write_text(summary)
     if capture_card0:
         capture.finish(hashlib.sha256(summary.encode()).hexdigest())
+    if tail_capture is not None:
+        tail_capture.finish(hashlib.sha256(summary.encode()).hexdigest(),
+                            scope='target layers and associated links of the selected card per layer')
 
 
 def run_full_step(w, hardware, reference, output, capture_card0, source_sha256, started):
@@ -1070,6 +1148,12 @@ def run_full_step(w, hardware, reference, output, capture_card0, source_sha256, 
         result['adaptive_return_paths'] = dict(scheduler.adaptive_return_paths)
     if hardware.get('moe_adaptive_dispatch_path'):
         result['adaptive_dispatch_paths'] = dict(scheduler.adaptive_dispatch_paths)
+    if hardware.get('no_hbm'):
+        if any('/HBM/' in path or path.endswith('/MEM') for path in scheduler.stats):
+            raise RuntimeError('complete no-HBM step included legacy memory traffic')
+        result['no_hbm'] = dict(sram_backing=dict(w.direct_hbm.stats),kv=dict(w.kv_stats),
+                                host_requests=w.direct_hbm.request_log,engram_hot_waves=w.engram_hot_waves)
+        (output/'sram_placement.json').write_text(json.dumps(w.allocations,separators=(',',':'))+'\n')
     summary = json.dumps(result,indent=2)+'\n'
     (output/'summary.json').write_text(summary)
     if capture is not None:
@@ -1079,8 +1163,9 @@ def run_full_step(w, hardware, reference, output, capture_card0, source_sha256, 
 
 
 class Card0Capture:
-    def __init__(self,output):
+    def __init__(self,output,cards=()):
         self.output = output
+        self.cards = cards
         self.output.mkdir()
         self.paths,self.ops = {},{}
         self.counts,self.minima,self.maxima = [],[],[]
@@ -1094,19 +1179,21 @@ class Card0Capture:
     def start_layer(self,layer):
         self.close()
         assert layer==len(self.counts)
+        self.card = self.cards[layer] if self.cards else 0
+        self.card_path = f'System/Cards/Card {self.card}/'
         self.stream = gzip.open(self.output/f'layer_{layer}.jsonl.gz','wt',compresslevel=1)
         self.counts.append(0)
         self.minima.append(None)
         self.maxima.append(0)
 
-    @staticmethod
-    def accepts(path,context,meta):
+    def accepts(self,path,context,meta):
         if not path:
             return False
-        return path.startswith('System/Cards/Card 0/') or (path.startswith('System/Interconnect/') and (
-            meta.get('source_router',context.get('source_router',-160))//160==0
-            or meta.get('target_router',context.get('target_router',-160))//160==0
-            or any(r//160==0 for r in meta.get('target_routers',()))))
+        card = self.card
+        return path.startswith(self.card_path) or (path.startswith('System/Interconnect/') and (
+            meta.get('source_router',context.get('source_router',-160))//160==card
+            or meta.get('target_router',context.get('target_router',-160))//160==card
+            or any(r//160==card for r in meta.get('target_routers',()))))
 
     def record(self,e,_):
         path = e['resource']
@@ -1141,6 +1228,8 @@ class Card0Capture:
         meta = dict(paths=list(self.paths),ops=list(self.ops),layer_events=self.counts,
                     min_tick=self.minima,max_tick=self.maxima,reference_sha256=summary,
                     scope=scope)
+        if self.cards:
+            meta['cards'] = self.cards
         (self.output/'manifest.json').write_text(json.dumps(meta,indent=2)+'\n')
 
 
@@ -1150,6 +1239,8 @@ if __name__=='__main__':
     parser.add_argument('--case',choices=('baseline','acc','matmul'),required=True)
     parser.add_argument('--output',type=Path,required=True)
     parser.add_argument('--capture-card0',action='store_true')
+    parser.add_argument('--tail-capture-cards',type=int,nargs='+',default=(),
+                        help='Also capture one selected card per layer for tail analysis')
     parser.add_argument('--combine-tile-rows',type=int,default=0,choices=(0,4,8,16,32))
     parser.add_argument('--return-ready-order',action='store_true')
     parser.add_argument('--index-prefix-merge',action='store_true')
@@ -1389,6 +1480,14 @@ if __name__=='__main__':
                         help='Decode the L2 selected KV once per die for each expanded-cache query')
     parser.add_argument('--nohbm-l2-share-expansion-rows',type=int,default=512,choices=(16,32,64,128,256,512),
                         help='Decoded rows per transfer from one L2 head group to its sibling')
+    parser.add_argument('--nohbm-l2-gather-rows',type=int,default=512,choices=(32,64,128,256,512),
+                        help='Selected packed rows made visible to L2 expansion at a time')
+    parser.add_argument('--nohbm-die-expand-swa',action='store_true',
+                        help='Decode each sliding-window history once per die before distribution')
+    parser.add_argument('--nohbm-l2-split-qk',action='store_true',
+                        help='Score sliding-window and resident selected KV separately in L2')
+    parser.add_argument('--nohbm-l2-early-current-kv',action='store_true',
+                        help='Stage and expand L2 current sliding-window KV before the index branch')
     parser.add_argument('--nohbm-expert-a-prefetch',action='store_true',
                         help='Double-buffer BF16 activation panels for single-tile routed expert GEMMs')
     parser.add_argument('--nohbm-weight-staging-bytes',type=int,
@@ -1425,12 +1524,22 @@ if __name__=='__main__':
                         help='Widen the mixed index tail keys to MXFP8 and reuse the resident MX query')
     parser.add_argument('--nohbm-index-early-exchange', action='store_true',
                         help='Send immutable index scores to the die reducer before the private tile is ready')
+    parser.add_argument('--nohbm-index-topk-per-die',action='store_true',
+                        help='Start each die Top-K after its own score exchange')
     parser.add_argument('--nohbm-index-incremental-topk', action='store_true',
                         help='Select a die-local prefix Top-K before merging in the remaining scores')
     parser.add_argument('--nohbm-index-query-multicast', action='store_true',
                         help='Deliver compact index query shards directly from their producers to all scanners')
     parser.add_argument('--nohbm-read-retained-kv-in-place', action='store_true',
                         help='Unpack the L2 selection at its original address on the retaining L3/L4 cores')
+    parser.add_argument('--nohbm-l2-restore-chunk-rows',type=int,default=4096,choices=(512,1024,2048,4096,8192),
+                        help='Rows per cold-prefix SSD read and SRAM replication batch')
+    parser.add_argument('--nohbm-l2-restore-after-engram-waves',type=int,choices=range(8),
+                        help='Admit the cold-prefix reads after this many initial Engram waves')
+    parser.add_argument('--nohbm-l2-restore-pages-per-io',type=int,default=1,choices=(1,2,4,8,16,32),
+                        help='Model contiguous L2 prefix pages coalesced into each SSD command')
+    parser.add_argument('--nohbm-l2-restore-defer-replicas',action='store_true',
+                        help='Reserve replica copies after scheduling L0 while keeping early host reads')
     parser.add_argument('--nohbm-l2-body-replicas-only', action='store_true',
                         help='Store L2 keys in striped history and L2 body rows only in the four die replicas')
     parser.add_argument('--nohbm-l2-cold-prefix-rows', type=int, default=0,
@@ -1505,4 +1614,7 @@ if __name__=='__main__':
         args.nohbm_l2_share_expansion,args.nohbm_weight_staging_bytes,args.nohbm_reused_kv_query_pipeline,
         args.nohbm_engram_project_before_returns,args.nohbm_wo_b_l2_die_k,args.nohbm_l2_retained_in_place,
         args.nohbm_l2_share_expansion_rows,args.nohbm_expert_a_prefetch,args.nohbm_expert_down_m16_tail,
-        args.nohbm_prefetch_shared_combine,args.nohbm_per_core_weight_staging,args.nohbm_kv_reuse_engram_sram)
+        args.nohbm_prefetch_shared_combine,args.nohbm_per_core_weight_staging,args.nohbm_kv_reuse_engram_sram,
+        args.nohbm_l2_split_qk,args.nohbm_l2_early_current_kv,args.nohbm_l2_gather_rows,args.nohbm_die_expand_swa,
+        args.nohbm_index_topk_per_die,args.nohbm_l2_restore_chunk_rows,args.nohbm_l2_restore_after_engram_waves,
+        args.nohbm_l2_restore_pages_per_io,args.tail_capture_cards,args.nohbm_l2_restore_defer_replicas)
