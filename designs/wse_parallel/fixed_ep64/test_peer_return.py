@@ -96,6 +96,20 @@ class PeerReturnTest(unittest.TestCase):
             self.assertTrue(all(delivered[key].end>tick for tick,key,*_ in pending))
             self.assertFalse(w.comm_release.pending)
 
+    def test_return_focus_estimates_actual_format_and_slot_chunks(self):
+        w = PeerReturnWorkload(dict(H,comm_slots=16,combine_tile_rows=32,
+                                   nohbm_return_mxfp8=True,moe_return_burst_payload_bytes=32760),M,512,True)
+        self.assertLess(w.return_estimated_wire_bytes(8,0,1),w.return_estimated_wire_bytes(1,0,1))
+        for dest,row in ((1,BF16_HIDDEN_ROW),(8,MXFP8_HIDDEN_ROW)):
+            slot_row = BF16_HIDDEN_ROW+(0 if dest==1 else MXFP8_HIDDEN_ROW)
+            rows_per_slot = w.comm_release.stride//slot_row
+            count = rows_per_slot+1
+            # Include a final partial slot. Each full slot may require a
+            # full-size burst and a short tail, each padded to a whole flit.
+            expected = sum(math.ceil(min(32760,chunk-offset)/H['payload_flit_bytes'])*H['wire_flit_bytes']
+                           for chunk in (rows_per_slot*row,row) for offset in range(0,chunk,32760))
+            self.assertEqual(w.return_estimated_wire_bytes(dest,0,count),expected)
+
     def test_return_selects_other_aux_only_when_it_avails_earlier(self):
         finishes = []
         for alternate in (False,True):

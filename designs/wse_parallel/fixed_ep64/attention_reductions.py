@@ -45,6 +45,15 @@ def hierarchical_index_merge(w, card, rows, local, size, roots, *, implicit_posi
     workers = tuple(MAIN[die * die_lanes + i] for die in range(4) for i in range(rows))
     incremental = bool(score_spans and w.h.get('nohbm_index_incremental_topk'))
     per_score_ops = 13 if implicit_positions else 12
+    local_topk = w.h.get('nohbm_index_topk_per_die',False)
+    topk_by_worker = {}
+
+    def reduce_die(cores, deps, nbytes):
+        return w.stage(card,'index.die_merge_topk',deps,len(cores)*die_lanes*INDEX_TOP_K*per_score_ops,
+                       nbytes,cores=cores,output_bytes=len(cores)*row_bytes,candidate_scope='one_die_per_row',
+                       input_record_bytes=input_record_bytes,
+                       positions='shard_start_plus_offset' if implicit_positions else 'explicit_uint32')
+
     die_topk = None
     if w.h.get('nohbm_direct_attention_reductions') or w.h.get('nohbm_direct_index'):
         # Score shards are already resident on the scanning die. Transpose
@@ -57,6 +66,7 @@ def hierarchical_index_merge(w, card, rows, local, size, roots, *, implicit_posi
             score_base = bank*placement['bank_capacity']+placement['bank_fields']['scores']['offset']
             candidate_base = placement['workspace_bank_offsets'][bank]+rows*OUTPUT_WIDTH*8
         copies = []
+        by_die = [[] for _ in range(4)]
         prefix_topk = None
         for first,count,ready in score_spans or ((0,INDEX_TOP_K,local),):
             meta = dict(workspace_bank=bank)
@@ -78,7 +88,11 @@ def hierarchical_index_merge(w, card, rows, local, size, roots, *, implicit_posi
                     card, moves, [ready], 'index.die_candidate_exchange', 'index_reduction',
                     copy_local=True, die=die, **meta))
             if not incremental:
-                copies.extend(span_copies)
+                if local_topk:
+                    for deps, ready in zip(by_die,span_copies,strict=True):
+                        deps.append(ready)
+                else:
+                    copies.extend(span_copies)
                 continue
             candidates = die_lanes*count
             output_bytes = len(workers)*row_bytes
@@ -108,7 +122,15 @@ def hierarchical_index_merge(w, card, rows, local, size, roots, *, implicit_posi
                     retained_candidates_offset_bytes=state_offset,staging_output_offset_bytes=final_offset,
                     candidates_per_query=candidates+INDEX_TOP_K,score_shard_first=first,score_shard_count=count,
                     score_order='descending_score_ascending_position')
-        if not incremental:
+        if local_topk:
+            completed = []
+            for die,deps in enumerate(by_die):
+                cores = workers[die*rows:(die+1)*rows]
+                ready = reduce_die(cores,deps,size//4)
+                topk_by_worker.update(dict.fromkeys(cores,ready))
+                completed.append(ready)
+            die_topk = s.join('index.die_topk_all_visible',completed)
+        elif not incremental:
             inputs = s.join('index.die_candidates_visible', copies)
     else:
         inputs = w.candidate_spool(card, size, [local], workers)
@@ -116,13 +138,9 @@ def hierarchical_index_merge(w, card, rows, local, size, roots, *, implicit_posi
     # reconstructs each ordinal from the shard number and in-shard offset.
     if die_topk is None:
         assert not incremental
-        die_topk = w.stage(card, 'index.die_merge_topk', [inputs],
-                           rows * len(MAIN) * INDEX_TOP_K * per_score_ops, size, cores=workers,
-                           output_bytes=4*rows*row_bytes, candidate_scope='one_die_per_row',
-                           input_record_bytes=input_record_bytes,
-                           positions='shard_start_plus_offset' if implicit_positions else 'explicit_uint32')
+        die_topk = reduce_die(workers,[inputs],size)
     peers = [(src, roots[i % rows]) for i, src in enumerate(workers) if src != roots[i % rows]]
-    reads = [s.memory(card, row_bytes, [die_topk], 'index.die_topk_sram_read',
+    reads = [s.memory(card, row_bytes, [topk_by_worker.get(src,die_topk)], 'index.die_topk_sram_read',
                       hbm=False, core=src, **({'staging_offset_bytes':final_offset} if incremental else {}))
              for src, _ in peers]
     arrived = s.tree([(router(card, src), router(card, dst), row_bytes) for src, dst in peers],

@@ -1,5 +1,6 @@
 """Causal and byte-count checks for streamed attention-to-MoE handoff."""
 import unittest
+from types import SimpleNamespace
 
 from .attention_moe_overlap import AttentionMoEOverlapWorkload, AttentionWave
 from .hbm_workload import BF16_HIDDEN_ROW, MXFP8_HIDDEN_ROW
@@ -1319,6 +1320,28 @@ class AttentionMoEOverlapTest(unittest.TestCase):
             self.assertEqual(first['staging_offset_bytes'],second['staging_offset_bytes'])
             self.assertLess(second['start_tick'],projection[1].end)
             self.assertGreaterEqual(second['start_tick'],first['end_tick'])
+
+    def test_engram_alias_releases_only_after_every_gate(self):
+        w = make_workload(batch=1024,engram_prefetch=True,engram_wave_handoff=True,
+                          nohbm_engram_projection_sram=True,decode_layer_wave_handoff=True,
+                          mhc_carried_mix=True,mhc_distributed_norm=True,moe_receiver_append=True,
+                          expert_balanced_columns=True,
+                          attention_moe_overlap=True,expert_decoded_panels=True,
+                          moe_return_source_sram=True,moe_return_sram_spill=True,
+                          nohbm_kv_reuse_engram_sram=True)
+        w.selected_kv_cache = SimpleNamespace(engram_release={})
+        s = w.s
+        s.context['layer_id'] = 1
+        prompt = s.event('fixture.prompt','fixture/token',ticks=1000)
+        late = s.event('fixture.late','fixture/token',[prompt],ticks=100_000)
+        w.decode_owner_waves[0] = ((0,0),late,(prompt,late))
+        w.engram_pending[0,1] = (prompt,prompt)
+        gate = w.engram(0,late,64,1)
+        self.assertIs(w.selected_kv_cache.engram_release[0],gate)
+        self.assertGreater(gate.end,late.end)
+        writes = [e for e in s.events if e['op_name']=='engram.gate_norm_residual.writeback']
+        self.assertEqual({e['engram_row_first'] for e in writes},{0,32})
+        self.assertEqual(gate.end,max(e['end_tick'] for e in writes))
 
     def test_attention_cannot_reuse_a_bank_until_its_frontend_drains(self):
         w = make_workload()

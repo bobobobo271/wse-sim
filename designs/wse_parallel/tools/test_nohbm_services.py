@@ -30,6 +30,8 @@ from fixed_ep64.nohbm import (AUX, BANKS, BF16_HIDDEN_ROW, CARD_SRAM_RATE, CORE_
 from fixed_ep64.nohbm import (ENGRAM_ROWS_PER_QUERY, PAGE, SSD_CAPACITY, engram_hot_rows,
                               engram_page_counts, plan_dense_staging)
 
+MODEL = json.loads((ROOT/'configs/comparison/model.json').read_text())
+
 
 class NoHBMServices(unittest.TestCase):
     def test_dense_staging_rechecks_the_shards_displaced_by_the_first_slot(self):
@@ -115,6 +117,42 @@ class NoHBMServices(unittest.TestCase):
                 self.assertLessEqual(max(e['end_tick'] for e in reads),min(e['start_tick'] for e in writes))
                 self.assertEqual(done.end,max(e['end_tick'] for e in writes))
 
+    def test_l2_cold_restore_admits_between_engram_waves(self):
+        s = self.scheduler(True)
+        s.context.update(layer_id=0)
+        w = NoHBMWorkload.__new__(NoHBMWorkload)
+        w.s, w.h = s, dict(nohbm_l2_restore_after_engram_waves=2)
+        w.engram_hot_rows, w.engram_pages, w.engram_data = None, None, {}
+        order = []
+
+        def host_read(card,endpoints,pages,deps,name,**meta):
+            order.append(meta['query_first']//32)
+            return deps[0]
+
+        w.direct_hbm = SimpleNamespace(host_read=host_read)
+        with (patch.object(w,'issue_l2_prefix_restore',side_effect=lambda *args: order.append('restore')),
+              patch.object(w,'stage',side_effect=lambda card,name,deps,*args,**meta: deps[0])):
+            w.issue_engram(0,Done(-1,1000),256)
+        self.assertEqual(order,[0,1,'restore',2,3,4,5,6,7])
+        self.assertEqual(len(w.engram_data[0][1]),8)
+
+    def test_contiguous_restore_amortizes_commands_without_changing_bytes(self):
+        rows = []
+        for pages_per_io in (1,4):
+            s = self.scheduler(True)
+            s.hw['ssd_model'] = dict(read_iops=4_000_000,queue_depth=256,read_latency_us=40,
+                                     read_Bps=32_000_000_000,gather_Bps=64_000_000_000)
+            storage = SramBacking(s)
+            storage.host_read(0,[(AUX[0],64*PAGE)],64,[Done(-1,0)],
+                              'kv.l2_prefix_restore',ssd_pages_per_io=pages_per_io)
+            request, = storage.request_log
+            rows.append(request)
+        control,coalesced = rows
+        for key in ('pages','physical_bytes','payload_bytes','issue_tick'):
+            self.assertEqual(control[key],coalesced[key])
+        self.assertEqual(coalesced['ssd_commands'],16)
+        self.assertLess(coalesced['ssd_end_tick'],control['ssd_end_tick'])
+
     def test_l2_cold_prefix_restores_one_host_copy_and_gates_all_four_dies(self):
         s = self.scheduler(True)
         s.context.update(layer_id=0)
@@ -148,6 +186,31 @@ class NoHBMServices(unittest.TestCase):
         self.assertEqual(len(reads),64)
         self.assertEqual({e['ready_tick'] for e in reads},{restored.end})
         self.assertTrue(all(done.end>restored.end for done in inputs))
+
+    def test_cold_prefix_can_keep_early_host_reads_and_defer_replica_reservations(self):
+        s = self.scheduler(True)
+        s.context['layer_id'] = 0
+        w = NoHBMWorkload.__new__(NoHBMWorkload)
+        w.s,w.h = s,dict(nohbm_l2_restore_defer_replicas=True,nohbm_l2_restore_pages_per_io=2)
+        w.direct_hbm = SramBacking(s)
+        w.l2_prefix_pending,w.l2_prefix_restored = {},{}
+        source,*targets = GROUPS[::2]
+        bases = {core:4096 for group in (source,*targets) for core in group}
+        w.memory = dict(l2_ssd_prefix_restore=dict(rows=4096,chunk_rows=4096,issue_layer=0),
+                        l2_kv_history_replica=dict(bases=bases))
+        self.assertIsNone(w.issue_l2_prefix_restore(0,Done(-1,1000)))
+        host, = w.direct_hbm.request_log
+        self.assertEqual((host['issue_tick'],host['pages'],host['ssd_commands']),(1000,288,144))
+        self.assertFalse(w.l2_prefix_restored)
+        path = f'System/Cards/Card 0/Die 1/Core {targets[0][0]}/SRAM'
+        earlier = s.event('other_layer_0_write',path,[Done(-1,host['sram_ready_tick'])],ticks=100)
+        restored = w.finish_l2_prefix_restore(0)
+        self.assertFalse(w.l2_prefix_pending)
+        writes = [e for e in s.events if e['op_name']=='kv.l2_prefix_restore_replicas.sram_write']
+        self.assertEqual(len(writes),48)
+        self.assertEqual(sum(e['bytes'] for e in writes),3*4096*288)
+        self.assertGreaterEqual(next(e['start_tick'] for e in writes if e['resource']==path),earlier.end)
+        self.assertEqual(restored.end,max(e['end_tick'] for e in writes))
 
     def test_expanded_kv_slots_follow_selected_wave_ids_and_keep_the_original_version(self):
         h = dict(sram_bytes_per_core=22_000_000_000//136,hbm_Bps_per_card=1)
@@ -325,6 +388,42 @@ class NoHBMServices(unittest.TestCase):
         self.assertEqual(pre['FLOPs'],128*32*448*13)
         self.assertEqual(update['FLOPs'],128*(32*64+512)*13)
         self.assertEqual(backing.stats['index_reduction_destination_write_bytes'],payload)
+        self.assertEqual(done.end,final['end_tick'])
+
+    def test_index_topk_starts_each_die_when_its_own_scores_are_visible(self):
+        s = self.scheduler(True)
+        s.context.update(layer_id=2,attention_buffer_bank=1)
+        backing = SramBacking(s)
+        layout = full_scan_index_layout(attention_bank_layout(),4_000_000,65536,63488,
+                                        implicit_positions=True)
+        copy = backing.copy
+
+        def delayed_copy(card,moves,deps,name,region,**meta):
+            if meta['die']==3 and meta['index_score_first']==448:
+                deps = [*deps,Done(-1,2_000_000)]
+            return copy(card,moves,deps,name,region,**meta)
+
+        def stage(card,name,deps,flops,size,*,cores,**meta):
+            die = cores[0]//34
+            return s.event(name,f'fixture/Die {die}/'+name,deps,ticks=1000,nbytes=size,flops=flops)
+
+        flags = dict(nohbm_direct_index=True,nohbm_index_topk_per_die=True)
+        w = SimpleNamespace(s=s,h=flags,direct_hbm=backing,full_scan_layouts={2:layout},stage=stage)
+        prefix,tail = Done(-1,1000),Done(-1,10*66_000)
+        payload = 32*128*512*4
+        with patch.object(backing,'copy',side_effect=delayed_copy):
+            done = hierarchical_index_merge(w,0,32,tail,payload,MAIN[:32],implicit_positions=True,
+                                            score_spans=((0,448,prefix),(448,64,tail)))
+        merges = [e for e in s.events if e['op_name']=='index.die_merge_topk']
+        self.assertEqual(len(merges),4)
+        writes = [e for e in s.events if e['op_name']=='index.die_candidate_exchange.sram_write']
+        for die,merge in enumerate(merges):
+            self.assertEqual(merge['ready_tick'],max(e['end_tick'] for e in writes if e['die']==die))
+        self.assertLess(max(e['end_tick'] for e in merges[:3]),merges[3]['ready_tick'])
+        self.assertEqual(sum(e['FLOPs'] for e in merges),32*128*512*13)
+        self.assertEqual(backing.stats['index_reduction_destination_write_bytes'],payload)
+        final, = [e for e in s.events if e['op_name']=='index.final_merge_topk']
+        self.assertGreaterEqual(final['start_tick'],merges[3]['end_tick'])
         self.assertEqual(done.end,final['end_tick'])
 
     def test_peer_rows_use_rank_slots_and_wait_for_previous_gather(self):
@@ -626,6 +725,55 @@ class NoHBMServices(unittest.TestCase):
             storage.read(0, [(core, 4*row) for core in group], [first], 'expert.mxfp8_input_gather',
                          physical_slot=slot, source_row_offset=62)
 
+    def test_draft_bf16_expert_inbox_uses_the_same_row_addresses_for_write_and_read(self):
+        s = self.scheduler(True)
+        s.context['layer_id'] = 40
+        backing = SramBacking(s)
+        slot = 0
+        root = GROUPS[slot][0]
+        base = 4096
+        row_bytes = BF16_HIDDEN_ROW
+        backing.expert_inboxes[slot] = (root, base, 8*row_bytes)
+        visible = backing.write(0, [(root, 2*row_bytes)], [], 'moe.dispatch_spool_write',
+                                physical_slot=slot, input_row_offset=6, input_rows=2)
+        backing.read(0, [(core, 2*row_bytes) for core in GROUPS[slot]], [visible],
+                     'expert.input', physical_slot=slot, input_row_offset=6)
+        events = [e for e in s.events if 'inbox_offset_bytes' in e]
+        self.assertTrue(events)
+        self.assertEqual({e['inbox_offset_bytes'] for e in events}, {base+6*row_bytes})
+        with self.assertRaises(AssertionError):
+            backing.write(0, [(root, 2*row_bytes)], [], 'moe.dispatch_spool_write',
+                          physical_slot=slot, input_row_offset=7, input_rows=2)
+
+    def test_native_mxfp8_input_uses_disjoint_banks_and_pads_only_the_tail(self):
+        s = self.scheduler(True)
+        w = NoHBMWorkload.__new__(NoHBMWorkload)
+        w.s, w.h = s, s.hw
+        w.ledger = defaultdict(lambda:dict(FLOPs=0,logical_bytes=0,calls=0))
+        w.h['expert_mx_ops'] = 'gate-up'
+        w.pipeline_layout = bank_layout(8_000_000)
+        w.fp8_spools = {}
+        storage = SramBacking(s)
+        s.direct_read = storage.read
+        group = GROUPS[0]
+        row = MXFP8_HIDDEN_ROW
+        storage.expert_inboxes[0] = (group[0], 4096, 64*row)
+        regions,stride = compact_panel_fields(w.pipeline_layout,packed_rhs=True)
+        base = regions['down_accumulator_fp32']['offset']
+        for bank in (0,1):
+            w.expert_input(0,0,19,[Done(-1,1000)],False,retain_mxfp8=True,
+                           expert_buffer_bank=bank,input_ranges=((0,7),(24,12)))
+        copied = [e for e in s.events if e['op_name']=='expert.mxfp8_input_gather.sram_write']
+        pad = [e for e in s.events if e['op_name']=='expert.mxfp8_zero_pad']
+        self.assertEqual({e['destination_offset_bytes'] for e in copied},
+                         {base+i*stride+j*row for i in (0,1) for j in (0,7)})
+        self.assertEqual(sum(e['bytes'] for e in copied),2*len(group)*19*row)
+        self.assertEqual(len(pad),2*len(group))
+        self.assertTrue(all(e['bytes']==13*row for e in pad))
+        self.assertEqual({e['staging_offset_bytes'] for e in pad},
+                         {base+i*stride+19*row for i in (0,1)})
+        self.assertNotIn('expert.mxfp8_unpack',w.ledger)
+
     def test_shared_collects_column_shards_once_and_multicasts_explicit_wave(self):
         s = self.scheduler(True)
         storage = SramBacking(s)
@@ -672,6 +820,7 @@ class NoHBMServices(unittest.TestCase):
             with self.subTest(fanout=fanout):
                 s = self.scheduler(True)
                 workload = NoHBMWorkload.__new__(NoHBMWorkload)
+                workload.m = MODEL
                 workload.h = dict(nohbm_die_selected_kv=True, nohbm_kv_fill_fanout=fanout)
                 workload.direct_hbm = SramBacking(s)
                 workload.iteration = 0
@@ -722,6 +871,7 @@ class NoHBMServices(unittest.TestCase):
         s = self.scheduler(True)
         s.context['layer_id'] = 2
         w = NoHBMWorkload.__new__(NoHBMWorkload)
+        w.m = MODEL
         w.s = s
         w.h = dict(nohbm_die_selected_kv=True,nohbm_replicate_l2_kv=True)
         w.direct_hbm = SramBacking(s)
@@ -775,6 +925,7 @@ class NoHBMServices(unittest.TestCase):
         s = self.scheduler(True)
         s.context['layer_id'] = 2
         w = NoHBMWorkload.__new__(NoHBMWorkload)
+        w.m = MODEL
         w.h = dict(nohbm_l2_query_pipeline=True,nohbm_die_selected_kv=True,nohbm_replicate_l2_kv=True)
         w.s = s
         w.direct_hbm = SramBacking(s)
@@ -839,6 +990,9 @@ class NoHBMServices(unittest.TestCase):
             with self.subTest(chunk_rows=chunk_rows):
                 self.check_l2_shared_expansion(chunk_rows)
 
+    def test_l2_segmented_gather_allows_first_unpack_before_final_gather(self):
+        self.check_l2_shared_expansion(32,gather_rows=128)
+
     def test_engram_alias_bounds_and_last_consumer_fence(self):
         w = SimpleNamespace(
             b=64,h={'nohbm_kv_reuse_engram_sram':True,'sram_bytes_per_core':20_000_000,
@@ -859,12 +1013,13 @@ class NoHBMServices(unittest.TestCase):
         self.assertEqual(cache.wait_for_engram(0,2,32),[])
         self.check_l2_shared_expansion(32,engram=True)
 
-    def check_l2_shared_expansion(self, chunk_rows, *, engram=False):
+    def check_l2_shared_expansion(self, chunk_rows, *, engram=False, gather_rows=512):
         s = self.scheduler(True)
         s.context['layer_id'] = 2
         w = NoHBMWorkload.__new__(NoHBMWorkload)
         w.s,w.h = s,s.hw
-        w.h.update(nohbm_l2_share_expansion=True,nohbm_l2_share_expansion_rows=chunk_rows)
+        w.h.update(nohbm_l2_share_expansion=True,nohbm_l2_share_expansion_rows=chunk_rows,
+                   nohbm_l2_query_pipeline=True,nohbm_l2_gather_rows=gather_rows)
         w.direct_hbm = SramBacking(s)
         w.ledger = defaultdict(lambda:dict(FLOPs=0,logical_bytes=0,calls=0))
         w.selected_kv_banks = GROUPS[1::2]
@@ -872,13 +1027,9 @@ class NoHBMServices(unittest.TestCase):
         query_bytes = 512*288
         parts = [dict(lane=0,rows=2),dict(lane=1,rows=1)]
         history = dict(kv_source_layer=2,index_source_layer=2,query_first=0)
-        ready, _ = w.gather_l2_replica_batch(
-            0,{0:query_bytes,1:query_bytes},dict.fromkeys(MAIN,packed),
-            [Done(-1,1000)],history,dict(attention_local_query=0),retain=False)
-        tail, _ = w.gather_l2_replica_batch(
-            0,{0:query_bytes},dict.fromkeys(MAIN,packed+query_bytes),
-            [Done(-1,1000)],history,dict(attention_local_query=1),retain=False)
-        delivery = tuple(zip(ready,tail,strict=True))
+        gather_ready = 1_000_000 if gather_rows!=512 else 1000
+        delivery = w.gather_l2_replicas(0,{0:2*query_bytes,1:query_bytes},dict.fromkeys(MAIN,packed),
+                                         [Done(-1,gather_ready)],history,dict(staging_offset_bytes=packed),retain=False)
         self.assertEqual([tuple(val is not None for val in pair) for pair in delivery],
                          [(True,False),(False,True)]*4)
         cache = SelectedKVCache.__new__(SelectedKVCache)
@@ -908,6 +1059,19 @@ class NoHBMServices(unittest.TestCase):
             self.assertTrue(all(e['ready_tick']>=prior[query].end for e in conv))
             self.assertTrue(all(e['ready_tick']>=prior[1-query].end for e in peer))
             self.assertEqual(visible[1-query].visible[query].end,max(e['end_tick'] for e in peer))
+            if gather_rows!=512:
+                arrivals = delivery[query][query]
+                writes = [e for e in s.events if e['op_name']=='attention.packed_kv_replica_gather.sram_write'
+                          and e['die']==0 and e['attention_local_query']==query]
+                self.assertEqual(sum(e['bytes'] for e in writes),(2-query)*query_bytes)
+                self.assertLess(min(e['ready_tick'] for e in conv),arrivals[-1].end)
+                for segment,arrival in enumerate(arrivals):
+                    start = packed+query*query_bytes+segment*gather_rows*288
+                    segment_writes = [e for e in writes if e['selected_row_first']==segment*gather_rows]
+                    self.assertEqual({a for e in segment_writes for a in e['selected_offsets'].values()},{start})
+                    self.assertEqual(max(e['end_tick'] for e in segment_writes),arrival.end)
+                    self.assertTrue(all(e['ready_tick']>=arrival.end for e in conv
+                                        if start<=e['staging_selected_offset_bytes']<start+gather_rows*288))
             for index in range(chunks):
                 packed_offset = packed+(query*512+index*chunk_rows)*288
                 unpacked = [e for e in s.events if e['op_name']=='attention.kv_unpack_scale.writeback'
@@ -953,6 +1117,7 @@ class NoHBMServices(unittest.TestCase):
     def test_compact_selected_kv_uses_live_inputs_and_packs_the_remaining_waves(self):
         s = self.scheduler(True)
         w = NoHBMWorkload.__new__(NoHBMWorkload)
+        w.m = MODEL
         w.h = dict(nohbm_die_selected_kv=True)
         w.direct_hbm = SramBacking(s)
         w.iteration = 0
@@ -984,6 +1149,7 @@ class NoHBMServices(unittest.TestCase):
         s = self.scheduler(True)
         s.context['layer_id'] = 3
         w = NoHBMWorkload.__new__(NoHBMWorkload)
+        w.m = MODEL
         w.s = s
         w.h = dict(nohbm_die_selected_kv=True,nohbm_read_retained_kv_in_place=True)
         w.direct_hbm = SramBacking(s)
@@ -1019,6 +1185,7 @@ class NoHBMServices(unittest.TestCase):
                 s = self.scheduler(True)
                 s.context['layer_id'] = 3
                 w = NoHBMWorkload.__new__(NoHBMWorkload)
+                w.m = MODEL
                 w.s = s
                 w.h = dict(nohbm_die_selected_kv=True,nohbm_reused_kv_query_pipeline=True,
                            nohbm_read_retained_kv_in_place=in_place)
@@ -1161,6 +1328,43 @@ class NoHBMServices(unittest.TestCase):
         writes = [e for e in s.events if e['op_name']=='attention.swa_die_append.sram_write']
         self.assertEqual([e['bytes'] for e in writes], [4*528]*32)
         self.assertTrue(all(e['start_tick'] >= ends for e in writes))
+
+    def test_die_swa_owner_expansion_writes_full_and_trimmed_lanes(self):
+        s = self.scheduler(True)
+        w = NoHBMWorkload.__new__(NoHBMWorkload)
+        w.s,w.h,w.b = s,s.hw,64
+        w.ledger = defaultdict(lambda:dict(FLOPs=0,logical_bytes=0,calls=0))
+        w.direct_hbm = SramBacking(s)
+        w.swa_banks = tuple(group[::2] for group in GROUPS[1::2])
+        bases = {core:4096 for group in w.swa_banks for core in group}
+        ring_bytes = 136*528
+        w.memory = {'die_swa':{'offsets':bases,'bytes_per_ring':ring_bytes}}
+        first, layer, dest = 64,2,2_000_000
+        lanes = {p['lane']:swa_verification_layout(p,first) for p in row_partitions(32)}
+        readers,visible = w.expand_die_swa_history(0,first,layer,lanes,Done(-1,1234),dest)
+        self.assertEqual((len(readers),len(visible)),(4,8))
+        stats = w.direct_hbm.stats
+        self.assertEqual(stats['swa_expanded_read_bytes'],32*128*1024)
+        self.assertEqual(stats['swa_expanded_destination_write_bytes'],32*(128+2*126)*1024)
+        unpack = [e for e in s.events if e['op_name']=='attention.kv_unpack_scale.read']
+        self.assertEqual({e['staging_input_offset_bytes'] for e in unpack},{4096+18*ring_bytes})
+        self.assertEqual(sum(e['bytes'] for e in unpack),32*128*528)
+        for event in s.events:
+            name = event['op_name']
+            if name.endswith('.noc'):
+                self.assertNotIn('/Interdie/',event['resource'])
+            if name.startswith('attention.swa_die_expanded') and name.endswith('.sram_write'):
+                core = int(event['resource'].rsplit('/',2)[1].split()[-1])
+                die = core//34
+                self.assertNotIn(core,w.swa_banks[die])
+                self.assertLessEqual(readers[die].end,event['start_tick'])
+                self.assertLessEqual(event['end_tick'],visible[2*die].end)
+                shift = 2*1024 if name.endswith('common.sram_write') and core in GROUPS[2*die][::2] else 0
+                self.assertEqual(event['destination_offsets'][core],dest+shift)
+        w.append_die_swa(0,first,layer,readers)
+        writes = [e for e in s.events if e['op_name']=='attention.swa_die_append.sram_write']
+        self.assertEqual(sum(e['bytes'] for e in writes),32*4*528)
+        self.assertTrue(all(max(d.end for d in readers)<=e['start_tick'] for e in writes))
 
 
 if __name__ == '__main__':

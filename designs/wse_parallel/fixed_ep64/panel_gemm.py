@@ -701,7 +701,7 @@ class PanelGemmMixin:
                                      packed_input_offset=base+fields['gate_fp32']['offset'],
                                      bf16_input_offset=base+fields['input_bf16']['offset'])
                 if self.expert_mx:
-                    placement['retain_mxfp8'] = True
+                    placement.update(retain_mxfp8=True,expert_buffer_bank=bank)
                 if 'physical_input_ranges' in input_jobs[index]:
                     placement['input_ranges'] = input_jobs[index]['physical_input_ranges']
                 token = self.expert_input(card,slot,rows,waits,False,**placement)

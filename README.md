@@ -1,14 +1,46 @@
 # wse-sim
 
-## 最新 64 卡 Decode 与泳道图
+## 无 HBM 的 64 卡解码仿真
 
-64 卡各处理 64 个请求，128K 上下文，无预热运行完整一步。WSE-lite 预测时延为 **40.582 ms**，每卡 **5,125.4 token/s**。DeepInfer 950DT 同批量官方曲线约为 **8,373.8 token/s/card**。两边均按每请求每步 3.25 个 token 折算。
+`wse-sim_noHBM_vs_950DT` 对 DeepSeek-V4.1-Flash-1017 做离散事件仿真。64 卡采用 64 路专家并行（EP64），每卡 64 个请求，上下文长度为 128K。每卡配置 22 GB 片上静态随机存储器（SRAM），合计带宽 220 TB/s，独享 1 TB 主机固态盘和 384 GB/s 主机到设备链路。两次运行的高带宽内存（HBM）容量和带宽均为零。
 
-- [前五层可展开硬件泳道](resource_timeline.html)展示 Card 0 的 Die、Core、Cube、Vec、SRAM 和相关链路。下载 HTML 即可离线查看。
-- [前五层 64 卡阶段总览](front5_timeline.html)展示各卡的 Attention 与 MoE 阶段，可按层、按卡查看。
-- [对比报告](snapshot/ep64-b64/latest/comparison.zh.md) · [完整运行摘要](snapshot/ep64-b64/latest/summary.json) · [验收记录](snapshot/ep64-b64/latest/verification.json) · [复现命令](designs/wse_parallel/fixed_ep64/README.md#b64-完整一步及同轮前五层泳道)
+| 运行范围 | 主干第 0 至 4 层 | 第 0 卡硬件流水 | 64 卡阶段总览 | 仿真源码 |
+|---|---:|---|---|---|
+| 完整解码步内截取 | **3.592223 ms** | [硬件泳道](resource_timeline.html) | [阶段泳道](front5_timeline.html) | [997b451](https://github.com/bobobobo271/wse-sim/tree/997b4511a4dbd72e83362e1253c83ffbfe7a09b4) |
+| 前五层独立运行 | **3.013950 ms** | [硬件泳道](snapshot/ep64-b64/standalone-front5/resource_timeline.html) | [阶段泳道](snapshot/ep64-b64/standalone-front5/front5_timeline.html) | [8d7e2ea](https://github.com/bobobobo271/wse-sim/tree/8d7e2eafb0e286b881f85c89e109961de7644273) |
 
-每次推送 `wse-sim_vs_950DT` 时，核对仓库根目录的两份 HTML 是否来自同一次最新已验收的 B64 完整步。如果有新结果，从仓库根目录运行 `python3 snapshot/ep64-b64/publish_views.py <运行目录>`，将两份 HTML 和 `snapshot/ep64-b64/latest/` 一起提交。
+下载 HTML 后用浏览器打开。硬件图可展开查看固态盘、主机聚合、主机到设备传输、片上网络、各核 SRAM、矩阵单元和向量单元。两行分别对应两次运行。分支最新代码还包含后续的调度和回归测试改动，表中时间按各自的运行快照记录。
+
+**完整一步耗时 91.095 ms，每卡 2,283.3 token/s。** 仿真从 3 层草稿模型开始，经过 40 层主干、输出投影和采样，直到全部服务结束。按每请求每步 3.25 个输出 token 折算，单卡吞吐约为 DeepInfer 950DT 公开稳态曲线（约 8,373.8 token/s）的 27.3%。WSE 仿真只运行一个无预热解码步。910B1 是运行仿真的服务器。
+
+整步将全部压缩键值缓存（KV cache）和滑窗放在 SRAM，跨层保留两批展开后的 KV。独立五层将窗口外历史归档到固态盘，能保留八批展开 KV。两组都采用合成的 Engram 查表轨迹和预置热行。完整模型的时延应以整步结果为准。
+
+- 完整一步的[对比报告](snapshot/ep64-b64/latest/comparison.zh.md)、[摘要](snapshot/ep64-b64/latest/summary.json)、[验收记录](snapshot/ep64-b64/latest/verification.json)和[逐核分配](snapshot/ep64-b64/latest/sram_placement.json)
+- 独立五层的[摘要](snapshot/ep64-b64/standalone-front5/summary.json)、[验收记录](snapshot/ep64-b64/standalone-front5/verification.json)和[逐核分配](snapshot/ep64-b64/standalone-front5/sram_placement.json)
+- [存储方案和历次实验记录](designs/wse_parallel/fixed_ep64/nohbm-plan.zh.md)
+
+### 复现已发布的无 HBM 结果
+
+在仿真服务器上使用表中对应的源码提交，进入仓库根目录。使用已安装项目依赖的 Python 环境和 Bash 4 以上版本。下例运行完整一步。独立五层请选择 `8d7e2ea`，并将 `profile` 改为 `standalone-front5`。
+
+```bash
+set -e
+profile=latest
+snap=snapshot/ep64-b64
+out=outputs/nohbm-b64-$profile
+export PYTHON=python3 PYTHONPATH="$PWD/designs/wse_parallel"
+export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
+(cd "$snap/nohbm-inputs" && sha256sum -c sha256.txt)
+mapfile -t opts < <(sed "s|^trace.input.json$|$snap/nohbm-inputs/trace.input.json|;s|^hot.input.json$|$snap/nohbm-inputs/hot.input.json|" "$snap/$profile/options.txt")
+bash "$snap/run_nohbm_front5.sh" "$out" designs/wse_parallel/configs/fixed_ep64/nohbm-ssd.json "${opts[@]}"
+if [[ $profile == latest ]]; then
+    "$PYTHON" designs/wse_parallel/tools/report_b64_full_step.py --run "$out"
+else
+    "$PYTHON" designs/wse_parallel/tools/verify_nohbm_front5.py --run "$out" --baseline "$snap/$profile/summary.json"
+fi
+```
+
+原始选项按运行顺序保留，重复指定的展开批次数和批次编号以最后一组为准。`latest/options.txt` 末尾的 `--full-step` 启用完整解码步。直接调用 `snapshot/ep64-b64/run.sh` 会使用原 HBM 基线。摘要沿用旧字段名 `direct_hbm_stats`，在本次无 HBM 运行里它与 `no_hbm.sram_backing` 相同。检查配置请看 `hardware.no_hbm`、`hardware.hbm_bytes_per_card`、`hardware.hbm_Bps_per_card` 和 `memory.per_card_hbm_bytes`。
 
 ## 八卡仿真框架
 

@@ -10,6 +10,7 @@ from heapq import heappop, heappush
 from .direct_hbm import install_direct_hbm
 from .mapping import GROUPS, MAIN, AUX, align, columns
 from .network import CARDS_PER_SERVER
+from .panel_gemm import compact_panel_fields
 from comparison.topology import router
 from comparison.scheduler import split
 
@@ -109,10 +110,18 @@ class HBMDirectMixin:
             packed = rows*MXFP8_HIDDEN_ROW
             # MX gate/up keep packed A in the down scratch until after up.
             region = self.pipeline_layout['fields']['down_accumulator_fp32' if retain_mxfp8 else 'gate_fp32']
+            packed_base = 0
+            if retain_mxfp8 and self.h.get('no_hbm'):
+                fields,stride = compact_panel_fields(self.pipeline_layout,packed_rhs=True)
+                region = fields['down_accumulator_fp32']
+                bank = meta['expert_buffer_bank']
+                assert bank in (0,1) and 2*stride <= self.pipeline_layout['reserved_bytes']
+                assert region['offset']+region['bytes'] <= fields['output_bf16']['offset']
+                packed_base = bank*stride
             if (32*MXFP8_HIDDEN_ROW if retain_mxfp8 else packed) > region['bytes']:
                 raise ValueError('packed expert input exceeds reserved staging')
             if retain_mxfp8:
-                meta['packed_a_buffer_offset'] = region['offset']
+                meta['packed_a_buffer_offset'] = packed_base+region['offset']
             if input_ranges is None:
                 received = [self.s.direct_read(card,[(c,packed) for c in cores],deps,
                                               'expert.mxfp8_input',physical_slot=slot,**meta)]
@@ -132,6 +141,8 @@ class HBMDirectMixin:
                     raise AssertionError('expert input gather does not match its tile row count')
             if retain_mxfp8 and rows < 32:
                 tail = (32-rows)*MXFP8_HIDDEN_ROW
+                if self.h.get('no_hbm'):
+                    meta['staging_offset_bytes'] = meta['packed_a_buffer_offset']+rows*MXFP8_HIDDEN_ROW
                 received = [self._panel_event(card,core,'expert.mxfp8_zero_pad','MEM',received,
                                                40+self._memory_ticks(tail),nbytes=tail,**meta) for core in cores]
             if retain_mxfp8 and self.h.get('expert_mx_ops')=='gate-up':

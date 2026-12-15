@@ -454,7 +454,7 @@ class PeerReturnWorkload(DirectHBMWorkload):
                     source = router(dest,self.return_sender_core(owner,slot))
                     target = router(owner,self.return_receiver_core(owner,dest,slot,when))
                     hops,rate,_ = self.s.transfer_plan(source,target)
-                    wire = ceil(count*BF16_HIDDEN_ROW/self.h['payload_flit_bytes'])*self.h['wire_flit_bytes']
+                    wire = self.return_estimated_wire_bytes(dest,owner,count)
                     when += ceil(wire*66e9/rate)+hops[-1][3]+hops[-1][4]
                 mask = meta['token_group_mask']
                 while mask:
@@ -491,6 +491,27 @@ class PeerReturnWorkload(DirectHBMWorkload):
             owner,dest,slot = key[:3]
             issued[key] = self.moe_return(dest,slot,owner,count,deps,**meta)
         return issued
+
+    def return_wire_row_bytes(self, dest, owner):
+        if self.return_mxfp8 and dest//CARDS_PER_SERVER!=owner//CARDS_PER_SERVER:
+            return MXFP8_HIDDEN_ROW
+        return BF16_HIDDEN_ROW
+
+    def return_estimated_wire_bytes(self, dest, owner, count):
+        """Apply the same slot and burst boundaries as the actual return path."""
+        wire_row = self.return_wire_row_bytes(dest,owner)
+        slot_row = BF16_HIDDEN_ROW+(wire_row if wire_row!=BF16_HIDDEN_ROW else 0)
+        rows_per_slot = self.comm_release.stride//slot_row
+        if not rows_per_slot:
+            raise ValueError('MoE return buffer does not fit one BF16 hidden row')
+        flit_payload = self.h['payload_flit_bytes']
+        flits = 0
+        for first in range(0,count,rows_per_slot):
+            payload = min(rows_per_slot,count-first)*wire_row
+            burst = self.return_burst_payload or payload
+            whole,tail = divmod(payload,burst)
+            flits += whole*((burst+flit_payload-1)//flit_payload)+(tail+flit_payload-1)//flit_payload
+        return flits*self.h['wire_flit_bytes']
 
     def commit_striped_return(self, dest, slot, owner, rows, deps, info):
         """Stage disjoint N64 columns and publish the row after both stripes land."""
@@ -683,7 +704,7 @@ class PeerReturnWorkload(DirectHBMWorkload):
             return s.join('moe.local_expert_hbm_visible', deps)
 
         send_core = self.return_sender_core(owner,slot)
-        compressed = self.return_mxfp8 and dest//CARDS_PER_SERVER != owner//CARDS_PER_SERVER
+        compressed = self.return_wire_row_bytes(dest,owner)==MXFP8_HIDDEN_ROW
         # A leased slot holds disjoint BF16 and packed ranges on each end.
         row_bytes = BF16_HIDDEN_ROW + (MXFP8_HIDDEN_ROW if compressed else 0)
         rows_per_chunk = self.comm_release.stride // row_bytes

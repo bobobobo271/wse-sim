@@ -176,14 +176,19 @@ class SelectedKVCache:
                 meta['selected_kv_engram_alias'] = True
             chunk_rows = w.h.get('nohbm_l2_share_expansion_rows',SELECTED_ROWS)
             assert SELECTED_ROWS % chunk_rows == 0
+            gathered = packed_ready[group+source][query]
+            gather_rows = w.h.get('nohbm_l2_gather_rows',SELECTED_ROWS)
+            if gather_rows!=SELECTED_ROWS:
+                assert len(gathered)*gather_rows == SELECTED_ROWS and gather_rows%chunk_rows==0
             sends, receives = [], []
             for start in range(0,SELECTED_ROWS,chunk_rows):
                 shift = start*WIDENED_ROW_BYTES
                 source_offsets = {core:offsets[core]+shift for core in senders}
                 target_offsets = {cores[peer][lane]:destinations[cores[peer][lane]]+shift for lane in lanes}
+                ready = gathered if gather_rows==SELECTED_ROWS else gathered[start//gather_rows]
                 expanded = w.unpack_attention_kv(
                     card,senders,[chunk_rows]*len(lanes),[0]*len(lanes),
-                    [packed_ready[group+source][query],*readers[source],*engram],
+                    [ready,*readers[source],*engram],
                     kv_scope='selected_kv_die_shared_expansion',
                     staging_selected_offset_bytes=packed_start+(query*SELECTED_ROWS+start)*288,
                     staging_output_offsets=source_offsets,**meta)
