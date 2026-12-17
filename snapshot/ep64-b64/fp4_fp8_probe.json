@@ -1,0 +1,34 @@
+{
+  "schema_version": 1,
+  "tile_shape": [
+    32,
+    32,
+    512
+  ],
+  "convert_elements": 1024,
+  "add_elements": 1024,
+  "mx_cube_cycles": 683,
+  "bf16_cube_cycles": 1315,
+  "convert_fp4_fp8_cycles": 19,
+  "vec_add_fp32_cycles": 43,
+  "accumulator": "explicit_vec_fp32",
+  "full_k_validated": true,
+  "validated_k": 5120,
+  "valid_rows": 19,
+  "workers_per_native_probe": 1,
+  "seed_coverage": [
+    1017,
+    1059
+  ],
+  "clock_hz": 1650000000,
+  "source_summary_sha256": {
+    "chain1": "d4049f49e7b050d0a1a4365b54ba55160a76c42f7ace64a4bda359a16babb8e5",
+    "chain2_vec": "5c7e17e1d63d84574666c0dec8be1c713ce76a7bd61a402ccb6d9572028e7a04",
+    "chain10_tail": "ea4b958be2b2724fe4180ac9ac3ed9cd26285edcd0923f154f8487dc68e90876"
+  },
+  "trace_sha256": {
+    "bf16_expanded": "f13ad87d5dd4be49f5d8deb0b8569117b9ed4533c69e324451feb49628f98c19",
+    "mx": "037de0a3e1c9c23e830ec671763fd6f46cfd9c9bc17ab3135c78dd48876fd37b"
+  },
+  "probe_sha256": "7913667b2fa96f21e67403b3f566fe5d20808f50d60155cbd8d39f138beb6ae6"
+}

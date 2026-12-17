@@ -320,33 +320,51 @@ class PeerReturnWorkload(DirectHBMWorkload):
         """Convert complete MX blocks where the authoritative BF16 columns live."""
         s = self.s
         layout = self.return_sram_layout
+        assert root in GROUPS[slot]
+        if s.native is not None and not s.tracing_card(card):
+            staged,nbytes = s.native.gather(self,card,root,rows,deps,GROUPS[slot],
+                                            layout['row_bytes'],info['output_row_offset'])
+        else:
+            staged,nbytes = self._pack_return_shards(card,slot,root,rows,deps,info)
+        previous = self.return_sram_read_release.get((card,slot))
+        if previous is None or staged.end>previous.end:
+            self.return_sram_read_release[card,slot] = staged
+        stats = self.moe_peer_return_stats
+        stats['sram_peer_rows'] += rows
+        stats['mxfp8_shard_rows'] += rows
+        stats['mxfp8_shard_gather_bytes'] += nbytes
+        return staged
+
+    def _pack_return_shards(self, card, slot, root, rows, deps, info):
+        s = self.s
+        layout = self.return_sram_layout
         packed_offset = rows*BF16_HIDDEN_ROW
         messages, reads = [], []
         remote_ranges = []
         root_ready = None
-        assert root in GROUPS[slot]
         for lane,(core,width) in enumerate(zip(GROUPS[slot],layout['row_bytes'],strict=True)):
             elements = width//2
             assert elements%32==0
             packed = rows*(elements+elements//32)
             key = card,core
             wait = deps if core==root else self._acquire(card,core,deps,packed)
-            part = dict(info,return_source_slot=self.comm_release.selected[key],
-                        return_core_columns=RETURN_COLUMN_RUNS[lane],
-                        return_packed_offset_bytes=packed_offset)
             base = self._return_sram_base(core)
             source = base+info['output_row_offset']*width
             assert source+rows*width<=base+layout['rows']*width
-            converted = self.stage(card,'moe.return_mxfp8_pack',wait,rows*elements*6,rows*width,
-                                 cores=(core,),output_bytes=packed,staging_input_offset_bytes=source,
-                                 staging_output_offset_bytes=packed_offset if core==root else 0,
-                                 scale_block_elements=32,**part)
+            part = dict(info,return_source_slot=self.comm_release.selected[key],
+                        return_core_columns=RETURN_COLUMN_RUNS[lane],
+                        return_packed_offset_bytes=packed_offset)
+            result = self.stage(card,'moe.return_mxfp8_pack',wait,rows*elements*6,rows*width,
+                                cores=(core,),output_bytes=packed,staging_input_offset_bytes=source,
+                                staging_output_offset_bytes=packed_offset if core==root else 0,
+                                scale_block_elements=32,**part)
+            if core!=root:
+                result = s.memory(card,packed,[result],'moe.return_mxfp8_shard_read',
+                                  hbm=False,core=core,staging_offset_bytes=0,**part)
             if core==root:
-                root_ready = converted
+                root_ready = result
             else:
-                read = s.memory(card,packed,[converted],'moe.return_mxfp8_shard_read',
-                                hbm=False,core=core,staging_offset_bytes=0,**part)
-                reads.append((key,read))
+                reads.append((key,result))
                 messages.append((router(card,core),router(card,root),packed))
                 remote_ranges.append((packed_offset,packed))
             packed_offset += packed
@@ -359,14 +377,7 @@ class PeerReturnWorkload(DirectHBMWorkload):
         staged = s.memory(card,nbytes,[gathered,root_ready],fn+'.writeback',hbm=False,core=root,
                           return_slot=self.comm_release.selected[card,root],
                           return_packed_ranges=remote_ranges,**info)
-        previous = self.return_sram_read_release.get((card,slot))
-        if previous is None or staged.end>previous.end:
-            self.return_sram_read_release[card,slot] = staged
-        stats = self.moe_peer_return_stats
-        stats['sram_peer_rows'] += rows
-        stats['mxfp8_shard_rows'] += rows
-        stats['mxfp8_shard_gather_bytes'] += nbytes
-        return staged
+        return staged,nbytes
 
     def return_stripe_receivers(self, dest, slot):
         first = self._moe_aux_endpoint(dest,slot)
@@ -397,6 +408,9 @@ class PeerReturnWorkload(DirectHBMWorkload):
                 endpoints += [(owner,core) for core in self.return_stripe_receivers(dest,slot)]
                 return max(ready,*(self.comm_release.next_release_tick(e) for e in endpoints))
             source = (dest,self.return_sender_core(owner,slot))
+            if self.s.native is not None and not self.return_dual_aux and not self.return_head_gate:
+                target = (owner,self.return_receiver_core(owner,dest,slot,ready))
+                return self.s.native.eligible(self.comm_release,source,target,ready)
             available = max(ready,self.comm_release.next_release_tick(source))
             receiver = self.return_receiver_core(owner,dest,slot,available)
             rx_ready = self.comm_release.next_release_tick((owner,receiver))
@@ -440,15 +454,17 @@ class PeerReturnWorkload(DirectHBMWorkload):
         waves = None
         focus = self.h.get('moe_return_focus_wave',False)
         first_waves = {}
+        # Neither score construction nor tier assignment commits a lease.
+        # Reuse this initial snapshot, then recheck on every queue pop.
+        initial = [eligible(ready,*key[:3],count,meta) for ready,key,count,_,meta in pending]
         if self.h.get('moe_return_ready_wave_priority'):
             # With routes and producer completion estimates available, favor
             # the waves whose last packet can reach the send/receive queues first.
             # This predicts priority only; each packet still reserves its slots
             # and link path with their current availability.
             score = defaultdict(dict)
-            for ready,key,count,_,meta in pending:
+            for when,(ready,key,count,_,meta) in zip(initial,pending,strict=True):
                 owner = key[0]
-                when = eligible(ready,*key[:3],count,meta)
                 if focus and owner!=key[1]:
                     _,dest,slot = key[:3]
                     source = router(dest,self.return_sender_core(owner,slot))
@@ -470,8 +486,7 @@ class PeerReturnWorkload(DirectHBMWorkload):
             stats['ready_wave_owner_layers'] = stats.get('ready_wave_owner_layers',0)+len(waves)
             stats['ready_wave_changed_owner_layers'] = stats.get('ready_wave_changed_owner_layers',0)+sum(
                 mask!=0b11 for mask in waves.values())
-        for ready,key,count,deps,meta in pending:
-            when = eligible(ready,*key[:3],count,meta)
+        for when,(ready,key,count,deps,meta) in zip(initial,pending,strict=True):
             priority = 0b11 if waves is None else waves[key[0]]
             tier = int(not (meta['token_group_mask'] & priority))
             if focus:
@@ -479,6 +494,9 @@ class PeerReturnWorkload(DirectHBMWorkload):
                 # across two groups. This affects priority, not eligibility.
                 tier = 0 if meta['token_group_mask'] & first_waves[key[0]] else tier+1
             queue.append((when//window,tier,when,ready,key,count,deps,meta))
+        if (self.s.native is not None and not self.return_dual_aux
+                and not self.return_two_sram_senders and not self.return_head_gate):
+            return self.s.native.issue_returns(self,queue,window)
         heapify(queue)
         issued = {}
         while queue:

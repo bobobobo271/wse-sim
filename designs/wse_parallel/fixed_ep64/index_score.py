@@ -285,3 +285,101 @@ def tiled_index_scores(w, card, layer, rows, positions, prefix, query, weights, 
                 w.index_score_bytes['reduced_score_bytes'] += output
                 wave += 1
     return s.join('index.score_complete',completed)
+
+
+def retain_candidate_ids(w,card,first,score,chosen):
+    """L20 reduces groups of eight aligned scores before reusing the scanner bank."""
+    from .nohbm import BANKS
+    bank = w.s.context['attention_buffer_bank']
+    layout = w.full_scan_layouts[20]
+    base = bank*layout['bank_capacity']
+    fields = layout['bank_fields']
+    blocks = 32*16384
+    assert fields['scores']['valid_bytes']==blocks*8*4//128
+    assert fields['local_candidates']['valid_bytes']>=blocks*4//128
+    scratch = base+fields['local_candidates']['offset']
+    reduced = w.stage(card,'index.candidate_block_max',[score,chosen],blocks*7,blocks*8*4,
+        cores=MAIN,output_bytes=blocks*4,staging_input_offset_bytes=base+fields['scores']['offset'],
+        staging_output_offset_bytes=scratch)
+    # Keep existing top-512 output and residual live. Use the upper 256 KiB
+    # of each reducer's 512 KiB merge workspace after the merge completes.
+    roots = tuple(MAIN[4*i] for i in range(32))
+    dest = layout['workspace_bank_offsets'][bank]+32*5120*8+256*1024
+    exchanged = w.direct_hbm.copy(card,[(src,dst,512) for src in MAIN for dst in roots],
+        [reduced],'index.candidate_transpose','candidate_maxima',copy_local=True,
+        staging_input_offset_bytes=scratch,workspace_output_offset_bytes=dest)
+    # Same vector cost model as the other top-k stages. Preserve source
+    # ordinals through selection and charge a second pass for sorting IDs.
+    size = 32*2048*4
+    selected = w.stage(card,'index.candidate_block_topk',[exchanged],blocks*12,blocks*4,
+        cores=roots,output_bytes=size,workspace_input_offset_bytes=dest,
+        workspace_output_offset_bytes=dest+65536)
+    ordered = w.stage(card,'index.candidate_sort_ids',[selected],32*2048*11,size,
+        cores=roots,output_bytes=size,workspace_input_offset_bytes=dest+65536,
+        workspace_output_offset_bytes=dest+73728)
+    stored = w.direct_hbm.copy(card,[(src,dst,512) for src in roots for dst in BANKS],
+        [ordered],'index.candidate_id_store','candidate_ids',store=True,copy_local=True,
+        workspace_input_offset_bytes=dest+73728,candidate_bank_offset_bytes=first*512)
+    w.index_score_bytes['candidate_ids_written'] += size
+    w.state[card,'candidate',first] = (w.iteration,stored)
+    return stored
+
+
+def load_candidate_keys(w,card,first,deps):
+    layout = w.memory['candidate_layout']
+    base = w.s.context['attention_buffer_bank']*w.attention_layout['bank_stride_bytes']
+    def address(name):
+        return base+layout['fields'][name]['offset']
+    from .nohbm import BANKS
+    version,stored = w.state[card,'candidate',first]
+    assert version==w.iteration and 0<=first<=224 and first%32==0
+    ids = w.direct_hbm.copy(card,[(BANKS[i//8],dst,32*16*4) for i,dst in enumerate(MAIN)],
+        [stored,*deps],'index.private_candidate_ids','candidate_ids',copy_local=True,
+        staging_offset_bytes=address('block_ids'),candidate_bank_offset_bytes=first*512)
+    w.index_score_bytes['candidate_ids_read'] += 32*2048*4
+    if w.h.get('candidate_replicas'):
+        from .nohbm import gather_candidate_keys
+        return ids,gather_candidate_keys(w,card,first,ids,address('packed'))
+    loaded = w.fetch_to(card,len(MAIN)*32*128*68,[ids],
+                        'index.private_or_candidate_read',MAIN,copy_local=True,
+                        staging_offset_bytes=address('packed'))
+    return ids,loaded
+
+
+def candidate_scores(w,card,layer,query,weights,first,prefetched=None):
+    """Process 128 keys per row and core, using one 64-key BF16 slice twice."""
+    s = w.s
+    layout = w.memory['candidate_layout']
+    bank = s.context['attention_buffer_bank']
+    def address(name):
+        return bank*w.attention_layout['bank_stride_bytes']+layout['fields'][name]['offset']
+    def multicast(key,token,field):
+        entries = w.weights[f'{layer}.{key}']['shards']
+        sources = [(a['core'],32*sum(n for _,n,_ in a['columns'])*2) for a in entries if a['bytes']]
+        assert sum(n for _,n in sources)==layout['fields'][field]['bytes']
+        return w.direct_hbm.copy(card,[(src,dst,n) for src,n in sources for dst in MAIN],
+            [token],'index.candidate_'+field,'candidate_'+field,multicast=True,copy_local=True,
+            staging_offset_bytes=address(field))
+    q = multicast('index_q',query,'query')
+    weight = multicast('index_weight',weights,'weight')
+    ids,loaded = prefetched if prefetched is not None else load_candidate_keys(
+        w,card,first,[query,weights])
+    count = 32*64*len(MAIN)
+    widened = bank*layout['workspace_stride']+layout['workspace']['widened']['offset']
+    previous = loaded
+    for half in (0,1):
+        ready = w.stage(card,'index.query_key_dequant',[previous],count*128*2,count*68,
+            cores=MAIN,output_bytes=count*256,workspace_offset_bytes=widened,
+            staging_input_offset_bytes=address('packed')+half*64*68,key_row_stride=128*68)
+        previous = w.stage(card,'index.score',[ready,q,weight],2*count*32*128,
+            count*256+len(MAIN)*32*(32*128*2+32*2),unit='Cube',dtype='bf16',cores=MAIN,
+            shape=[32,32,128,64],output_bytes=count*4,workspace_offset_bytes=widened,
+            staging_output_offset_bytes=address('scores')+half*64*4,score_row_stride_bytes=128*4,
+            index_key_count_per_core=64,index_key_first_per_core=half*64)
+    # Each scanner retains all 128 records, with the original 12 ops/score.
+    records = 2*count
+    w.index_score_bytes['candidate_rows'] += records
+    return w.stage(card,'index.local_topk',[previous,ids],records*12,records*4+records//8*4,
+                   cores=MAIN,output_bytes=records*8,staging_input_offset_bytes=address('scores'),
+                   position_block_offset_bytes=address('block_ids'),
+                   staging_output_offset_bytes=address('local'))

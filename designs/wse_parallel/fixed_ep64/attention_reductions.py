@@ -12,6 +12,15 @@ OUTPUT_WIDTH = 5120
 def column_projection_layers(h):
     return h.get('nohbm_wo_b_column_shards') or ()
 
+def uses_die_projection(h,layer):
+    return (layer==2 and h.get('nohbm_wo_b_l2_die_k')) or layer in h.get('die_projection_layers',())
+
+def die_projection_columns():
+    # Exactly ten 16-column units per worker. The last 32 columns are
+    # a real narrow tile and retain their K128 partial sums.
+    return [[(160*i+j,width,width) for j,width in ((0,64),(64,64),(128,32))]
+            for i in range(32)]
+
 def die_projection_groups():
     return tuple(GROUPS[g]+GROUPS[g+1] for g in range(0,len(GROUPS),2))
 
@@ -30,18 +39,39 @@ def index_merge_workspace(rows):
 
 
 def hierarchical_index_merge(w, card, rows, local, size, roots, *, implicit_positions=False,
-                             score_spans=()):
+                             score_spans=(), candidates_per_shard=INDEX_TOP_K):
     """Each Die reduces its exact local candidates before the final merge."""
     s = w.s
     die_lanes = len(MAIN) // 4
     row_bytes = INDEX_TOP_K * INDEX_RECORD_BYTES
     input_record_bytes = INDEX_RECORD_BYTES//2 if implicit_positions else INDEX_RECORD_BYTES
-    if size != rows * len(MAIN) * INDEX_TOP_K * input_record_bytes:
-        raise ValueError('hierarchical merge expects a full scan with 512 candidates per shard')
-    placement = w.full_scan_layouts[s.context['layer_id']]
-    bank0, bank1 = placement['workspace_bank_offsets']
-    if index_merge_workspace(rows) > bank1 - bank0:
-        raise ValueError('hierarchical merge exceeds the per-wave workspace')
+    if size != rows * len(MAIN) * candidates_per_shard * input_record_bytes:
+        raise ValueError('hierarchical merge input size mismatch')
+    buffered = candidates_per_shard==128 and w.h.get('candidate_banks')
+    if candidates_per_shard == INDEX_TOP_K:
+        placement = w.full_scan_layouts[s.context['layer_id']]
+        bank0, bank1 = placement['workspace_bank_offsets']
+        if index_merge_workspace(rows) > bank1 - bank0:
+            raise ValueError('hierarchical merge exceeds the per-wave workspace')
+    else:
+        # Short re-index: retain explicit source IDs. Reserve the residual,
+        # private keys, scores, local records, die inputs and final lists.
+        if (candidates_per_shard!=128 or implicit_positions or score_spans
+                or not w.h.get('nohbm_direct_index') or s.context['attention_buffer_bank'] not in ((0,1) if buffered else (0,))
+                or rows!=32 or s.context['layer_id'] not in (24,28,32,36)):
+            raise ValueError('short index needs one complete M32 bank and explicit IDs')
+        workspace = (rows*OUTPUT_WIDTH*8 + rows*candidates_per_shard*(256+4+input_record_bytes)
+                     + die_lanes*candidates_per_shard*input_record_bytes + 6*row_bytes)
+        if buffered:
+            layout = w.memory['candidate_layout']
+            bank = s.context['attention_buffer_bank']
+            base = bank*layout['workspace_stride']
+            die_input = base+layout['workspace']['die']['offset']
+            local_source = bank*w.attention_layout['bank_stride_bytes']+layout['fields']['local']['offset']
+            output = base+layout['workspace']['lists']['offset']
+            assert die_input+size//len(MAIN)<=output and output+6*row_bytes<=base+layout['workspace_stride']
+        elif workspace > w.h['core_workspace_bytes']:
+            raise ValueError('short index exceeds core workspace')
     workers = tuple(MAIN[die * die_lanes + i] for die in range(4) for i in range(rows))
     incremental = bool(score_spans and w.h.get('nohbm_index_incremental_topk'))
     per_score_ops = 13 if implicit_positions else 12
@@ -49,9 +79,10 @@ def hierarchical_index_merge(w, card, rows, local, size, roots, *, implicit_posi
     topk_by_worker = {}
 
     def reduce_die(cores, deps, nbytes):
-        return w.stage(card,'index.die_merge_topk',deps,len(cores)*die_lanes*INDEX_TOP_K*per_score_ops,
+        return w.stage(card,'index.die_merge_topk',deps,len(cores)*die_lanes*candidates_per_shard*per_score_ops,
                        nbytes,cores=cores,output_bytes=len(cores)*row_bytes,candidate_scope='one_die_per_row',
-                       input_record_bytes=input_record_bytes,
+                       **(dict(workspace_input_offset_bytes=die_input,workspace_output_offset_bytes=output)
+                          if buffered else {}),input_record_bytes=input_record_bytes,
                        positions='shard_start_plus_offset' if implicit_positions else 'explicit_uint32')
 
     die_topk = None
@@ -68,8 +99,10 @@ def hierarchical_index_merge(w, card, rows, local, size, roots, *, implicit_posi
         copies = []
         by_die = [[] for _ in range(4)]
         prefix_topk = None
-        for first,count,ready in score_spans or ((0,INDEX_TOP_K,local),):
+        for first,count,ready in score_spans or ((0,candidates_per_shard,local),):
             meta = dict(workspace_bank=bank)
+            if buffered:
+                meta.update(staging_source_offset_bytes=local_source,workspace_destination_offset_bytes=die_input)
             if score_spans:
                 # Both writes target disjoint columns of the same reducer
                 # input, in original [scanning core, position] order.
@@ -153,6 +186,10 @@ def hierarchical_index_merge(w, card, rows, local, size, roots, *, implicit_posi
                       staging_output_offset_bytes=final_offset+4*row_bytes) if incremental else {}
     if incremental:
         assert final_offset+5*row_bytes <= placement['workspace_bank_offsets'][bank]+index_merge_workspace(rows)
+    if buffered:
+        # Roots need not own the same row locally. Receive four records
+        # after this core's own list, then place the merged output last.
+        final_meta.update(workspace_offset_bytes=output,workspace_output_offset_bytes=output+5*row_bytes)
     return w.stage(card, 'index.final_merge_topk', [*writes, die_topk],
                    rows * 4 * INDEX_TOP_K * 12, rows*4*row_bytes, cores=roots,
                    output_bytes=rows*row_bytes, candidate_scope='four_dies_per_row',
@@ -237,6 +274,11 @@ def die_output_reduction(w, card, layer, rows, parts, owners, meta):
                    staging_input_offsets=receivers,dtype='fp32',**meta)
 
 
+@lru_cache(maxsize=32)
+def _projection_multicast(sources, workers, rows):
+    return tuple((core,dest,rows*width*2) for core,width in sources for dest in workers)
+
+
 def column_sharded_output_projection(w, card, layer, rows, group_outputs):
     bank = w.s.context['attention_buffer_bank']
     layout = w.attention_layout
@@ -245,11 +287,9 @@ def column_sharded_output_projection(w, card, layer, rows, group_outputs):
     key = f'{layer}.wo_b'
     shards = tuple((shard['core'],tuple(shard['columns'])) for shard in w.weights[key]['shards'])
     workers = tuple(core for core,_ in shards)
-    moves = []
-    for g in range(len(GROUPS)):
-        for shard in w.weights[f'{layer}.wo_a.{g}']['shards']:
-            width = sum(valid for _,valid,_ in shard['columns'])
-            moves.extend((shard['core'],dest,rows*width*2) for dest in workers)
+    sources = tuple((shard['core'],sum(valid for _,valid,_ in shard['columns']))
+                    for g in range(len(GROUPS)) for shard in w.weights[f'{layer}.wo_a.{g}']['shards'])
+    moves = _projection_multicast(sources,workers,rows)
     input_bytes = rows*8192*2
     assert input_bytes <= fields['projection_input_bf16']['bytes']
     assert sum(size for _,_,size in moves) == input_bytes*len(workers)
@@ -271,7 +311,7 @@ def sharded_output_projection(w, card, layer, rows, group_outputs):
     """Project eight input groups locally, then reduce FP32 output columns."""
     if layer in column_projection_layers(w.h):
         return column_sharded_output_projection(w,card,layer,rows,group_outputs)
-    grouped = layer==2 and w.h.get('nohbm_wo_b_l2_die_k')
+    grouped = uses_die_projection(w.h,layer)
     if grouped:
         parts = []
         fields = w.attention_layout['fields']

@@ -70,7 +70,7 @@ def report(run):
         for row in allocations:
             if row['allocated_bytes']:
                 by_core[row['core']].append(row)
-            if row['tensor'] in ('kv_history','swa'):
+            if row['tensor'] in ('kv_history','swa','candidate_ids','candidate_replica'):
                 regions[row['tensor']][row['core']] = row['valid_bytes']
         core_ends = {}
         placement_valid = True
@@ -85,6 +85,81 @@ def report(run):
                          for row in result['no_hbm']['host_requests'] if row['op']=='engram.lookup')
         kv_banks = memory['kv_history_bank_by_lane']
         kv_history = memory['kv_bytes']-memory['index_prefix_sram']
+        if hardware.get('reuse_index_groups'):
+            kv = result['no_hbm']['kv']
+            cache = result['selected_kv_cache_stats']
+            rows = 64*256*512
+            expanded = 64*hardware['nohbm_expanded_kv_waves']*32*512
+            checks.update(
+                index_fills=kv.get('history_sram_selected_rows',0)==8*rows,
+                reused_selections=kv.get('cross_layer_selected_rows',0)==30*rows,
+                packed_hits=kv.get('die_cached_selected_rows',0)==30*(rows-expanded),
+                expanded_hits=kv.get('expanded_selected_rows',0)==30*expanded,
+                eight_group_reuse=cache['hit_kv_rows']==8*30*expanded
+                    and cache['fill_kv_rows']==8*8*expanded,
+            )
+            if hardware.get('nohbm_kv_reuse_engram_sram'):
+                checks.update(engram_alias_readers=cache.get('engram_alias_readers')==64*8,
+                              engram_alias_gate_releases=cache.get('engram_alias_gate_releases')==64*2)
+        if hardware.get('draft_panels'):
+            checks['draft_expert_rows'] = result['expert_panel_stats']['draft_rows']==4096*3*3*3
+        if hardware.get('draft_ring'):
+            ring = result['no_hbm']['kv']
+            checks.update(draft_history=ring['draft_history_rows']==4096*3*128,
+                          draft_destinations=ring['draft_delivered_rows']==64*3*141312,
+                          draft_append=ring['draft_append_rows']==4096*3*3)
+        if hardware.get('early_up_reuse'):
+            checks['early_up_cache'] = result['expert_panel_stats']['early_up_tiles']>0
+        if hardware.get('candidate_banks'):
+            scores = result['index_score_bytes']
+            layout = memory['candidate_layout']
+            checks.update(candidate_keys=scores['candidate_rows']==64*4*256*16384,
+                          candidate_ids_written=scores['candidate_ids_written']==64*256*2048*4,
+                          candidate_ids_read=scores['candidate_ids_read']==64*4*256*2048*4,
+                          candidate_id_layout=regions['candidate_ids']==dict.fromkeys(BANKS,131072),
+                          candidate_workspace=2*layout['workspace_stride']<=3854336
+                            and layout['bank_end']+3997696<=7716864)
+        if hardware.get('candidate_replicas'):
+            traffic = result['no_hbm']['sram_backing']
+            replicas = memory['candidate_replicas']
+            reserved = align((126976+64*4104)*17)+2*65536
+            checks['replica_layout'] = (regions['candidate_replica']==dict.fromkeys(BANKS,reserved)
+                                        and replicas['bank_bytes']==reserved
+                                        and replicas['request_bytes']==65536)
+            for region,size,copies in (('candidate_append',64*256*68,4),
+                                       ('candidate_requests',64*4*256*2048*4,4),
+                                       ('candidate_key_shards',64*4*256*16384*68,1)):
+                checks[region] = (traffic[region+'_read_bytes']==size
+                                  and traffic[region+'_destination_write_bytes']==size*copies)
+        if hardware.get('layer_weight_reuse'):
+            storage = result['no_hbm']['sram_backing']
+            checks['layer_weight_traffic'] = (storage['dense_weights_read_bytes'] ==
+                storage['dense_weights_destination_write_bytes'] and storage['dense_weights_reused_bytes']>0)
+
+            if hardware.get('prefetch_weights') or hardware.get('draft_weight_prefetch'):
+                selected = set(range(5,10)) if hardware.get('prefetch_weights') else set()
+                if hardware.get('prefetch_late_weights'):
+                    selected.update(range(20,40))
+                if hardware.get('draft_weight_prefetch'):
+                    selected.update((41,42))
+                if hardware.get('nohbm_per_core_weight_staging'):
+                    prefixes = set(map(str,selected))
+                    expected = sum(row['valid_bytes'] for row in allocations
+                        if row['category']=='resident_dense' and row['core']!=row['compute_core']
+                        and row['tensor'].split('.')[0] in prefixes)
+                    checks['prefetch_volume'] = storage['dense_weights_prefetch_bytes']==64*expected
+                checks['prefetch_consumed'] = (0 < storage['dense_weights_prefetch_bytes'] ==
+                    storage['dense_weights_prefetch_used_bytes'] <= storage['dense_weights_read_bytes'])
+
+        if hardware.get('die_projection_layers'):
+            layers = set(hardware['die_projection_layers'])
+            if hardware.get('nohbm_wo_b_l2_die_k'):
+                layers.add(2)
+            rows = sum(256 if layer<40 else 192 for layer in layers)
+            payload = 64*rows*4*2048*2
+            storage = result['no_hbm']['sram_backing']
+            checks['die_projection_input'] = (storage['output_die_k_input_read_bytes']==payload
+                and storage['output_die_k_input_destination_write_bytes']==32*payload)
         checks.update(
             no_hbm=not hardware['hbm_bytes_per_card'] and not memory['per_card_hbm_bytes']
             and not any('/HBM/' in lane or lane.endswith('/MEM') for lane in capture['paths']),
@@ -100,6 +175,68 @@ def report(run):
             ssd_engram=memory['ssd_engram_bytes']<=SSD_CAPACITY
             and rounds=={(card,layer):8 for card in range(64) for layer in (1,14)},
         )
+    fp8 = hardware.get('routed_expert_fp8')
+    if fp8:
+        rows = result['pipeline_stats']['contribution_rows']
+        draft = result['expert_panel_stats']['draft_rows']
+        traffic = result['no_hbm']['sram_backing']
+        activation = rows*2304*33//32
+        boundary = (rows-draft)*8*16*2 if hardware.get('expert_balanced_columns') else 0
+        quant = ledger['expert.swiglu_mxfp8_pack']
+        checks.update(
+            expert_fp8_profile=hashlib.sha256((run/'fp4_fp8_probe.json').read_bytes()).hexdigest()==fp8['probe_sha256'],
+            expert_fp8_input='expert.mxfp8_unpack' not in ledger
+                and traffic['expert_inbox_read_bytes']==(rows-draft)*5280+draft*10240,
+            expert_fp8_draft=ledger['expert.draft_mxfp8_pack']['logical_bytes']==draft*16*5120*2,
+            expert_fp8_swiglu=quant['FLOPs']==rows*2304*fp8['quant_ops_per_element']
+                and quant['logical_bytes']==rows*2304*2,
+            expert_fp8_multicast=traffic['expert_activation_read_bytes']==activation
+                and traffic['expert_activation_destination_write_bytes']==activation*16,
+            expert_fp8_scale_boundary=traffic.get('expert_boundary_read_bytes',0)==boundary
+                and traffic.get('expert_boundary_destination_write_bytes',0)==boundary)
+        for op,width in (('gate',2304),('up',2304),('down',5120)):
+            prefix = 'expert.'+op+'.'
+            converted = ledger[prefix+'fp4_to_fp8']
+            packed = ledger[prefix+'panel_packed_read']
+            hits = ledger.get(prefix+'cached_panel_read',{}).get('logical_bytes',0)
+            checks['expert_fp8_'+op] = (
+                prefix+'fp4_unpack_scale' not in ledger
+                and prefix+'fp4_to_fp8' in capture['ops'] and prefix+'panel_accumulate' in capture['ops']
+                and converted['calls']==packed['calls']>0
+                and converted['FLOPs']*17==packed['logical_bytes']*32
+                and ledger[prefix+'panel_b_ready']['logical_bytes']==converted['FLOPs']*33//32+hits
+                and ledger[prefix+'output_write']['logical_bytes']==rows*width*2)
+    direct = hardware.get('interdie_topology')=='direct_full_mesh'
+    if direct:
+        links = result['resource_utilization']['link_families']
+        interdie = [key for key in capture['paths'] if '/Interdie/' in key]
+        pairs = {f'System/Cards/Card 0/Interdie/Die {a} to Die {b}'
+                 for a in range(4) for b in range(4) if a!=b}
+        checks.update(
+            full_mesh_links=links['interdie']['active_links']==64*12
+                and pairs=={key for key in interdie if ' IO R' not in key},
+            direct_core_links=0<links['die_io']['active_links']<=64*136*2
+                and any(key.endswith(' TX') for key in interdie)
+                and any(key.endswith(' RX') for key in interdie),
+            die_link_rates=all(row['raw_Bps']==hardware[rate] and row['wire_utilization']<=1
+                               for family,rate in [('die_io','die_io_wire_Bps_per_core'),
+                                                   ('interdie','interdie_wire_Bps')]
+                               for row in links[family]['busiest_by_wire_rate']))
+    if hardware.get('pe_model'):
+        from fixed_ep64.pe4 import SHARED, PRIVATE, PE_PEAK
+        stats=result['resource_utilization']['whole_system_unit_busy']
+        paths=capture['paths']
+        checks.update(
+            pe4_fabric=hardware['external_port_wire_Bps']==112e9 and
+                hardware['server_nic_wire_Bps_per_card']==hardware['server_uplink_wire_Bps']==896e9,
+            pe4_clocks=hardware['core_hz']==1650000000 and hardware['cellreg_bytes_per_pe']==262144,
+            pe4_peak=hardware['pe_model']=='split' or hardware['pe_cube_flops_per_cycle']==PE_PEAK,
+            pe4_services=all(0<=stats[k]['peak_unit_busy_ticks']<=result['model_ticks']
+                              and stats[k]['unit_count']==64*136*(4 if k in PRIVATE else 1)
+                              for k in SHARED+PRIVATE),
+            pe4_traces=all(any(p.endswith(f'/PE {pe}/Cube') for p in paths) for pe in range(4))
+                and all(any(p.endswith('/'+k) for p in paths) for k in SHARED+('CellReg',))
+                and not any(p.endswith(('/Vec','/Cube')) and '/PE ' not in p for p in paths))
     write_json(run/'verification.json',dict(passed=all(checks.values()),checks=checks,
                                             phase_audit=phase_audit,summary_sha256=summary_sha256))
     if not all(checks.values()):
@@ -133,6 +270,13 @@ def report(run):
         'digitized_reference_sha256': hashlib.sha256(reference_bytes).hexdigest(),
         'summary_sha256': summary_sha256,
     }
+    if direct:
+        metrics['interdie'] = {k:hardware[k] for k in ('interdie_topology','interdie_wire_Bps',
+                                'die_io_wire_Bps_per_core','link_die_ticks','die_io_link_ticks')}
+    if fp8:
+        metrics['routed_expert_fp8'] = dict(fp8)
+        if hardware.get('pe_model')=='ssm':
+            metrics['routed_expert_fp8']['cube_model']=hardware['pe_cost_model']
     write_json(run/'comparison.json',metrics)
     official = ('https://github.com/deepseek-ai/DeepInfer/blob/'
                 +source['deepinfer_commit']+'/doc/images/decode_pareto_ascend.png')
@@ -148,10 +292,29 @@ def report(run):
         expanded_waves = hardware.get('nohbm_expanded_kv_waves',0)
         wave_ids = hardware.get('nohbm_expanded_kv_wave_ids',range(expanded_waves))
         expanded = '、'.join(map(str,wave_ids)) or '无'
+        policy = ('第 2、8、14、20、24、28、32、36 层分别更新所选 KV。覆盖原有缓存前，先等旧版本的最后一次读取完成。'
+                  if hardware.get('reuse_index_groups') else '自第 8 层起，每层从片上历史重新收集本层选中的行。')
         storage = f"""
-每卡片上 SRAM 容量为 22 GB，合计带宽为 220 TB/s。本次放置占用每卡 {used:.3f} GB，单核最高占用 {peak:.3f} MB。专家和共享稠密权重、压缩后的键值缓存（KV cache）和滑窗留在 SRAM。第 2 层展开后的 KV 为这些查询批次保留跨层副本（从 0 编号）{expanded}。其余批次保留紧凑表示。自第 8 层起，每层从片上历史重新收集本层选中的行。
+每卡片上 SRAM 容量为 22 GB，合计带宽为 220 TB/s。本次放置占用每卡 {used:.3f} GB，单核最高占用 {peak:.3f} MB。专家和共享稠密权重、压缩后的键值缓存（KV cache）和滑窗留在 SRAM。编号为 {expanded} 的查询批次保留展开后的 KV，其余批次保留紧凑表示。{policy}
 
 每卡主机侧固态硬盘（SSD）容量为 1 TB，主机到设备带宽为 384 GB/s。Engram 查表使用合成地址轨迹和预置热行，两个查表层复用同一轨迹，热行命中率为 {hit_rate}。第 1 层的查表在主干嵌入前发起，第 14 层在第 13 层提供前序输入后发起。SSD 服务时间采用配置中的假设。
+"""
+    if direct:
+        storage += f'''
+每卡 4 个芯粒两两直连。每个芯粒有一个进出口，34 个核各有独立收发通道。每对芯粒每方向共享 {hardware['interdie_wire_Bps']/1e12:g} TB/s，单跳传播 {hardware['link_die_ticks']/66:g} ns。仿真假设每核接入线速为 {hardware['die_io_wire_Bps_per_core']/1e12:.3f} TB/s，每端传播 {hardware['die_io_link_ticks']/66:g} ns。进出口可同时服务三个方向，片内网格为每方向 {hardware['noc_wire_Bps']/1e9:g} GB/s。同机每对卡单向 {hardware['external_port_wire_Bps']/1e9:g} GB/s，跨机网卡和整机共享出口分别为 {hardware['server_nic_wire_Bps_per_card']/1e9:g} 和 {hardware['server_uplink_wire_Bps']/1e9:g} GB/s。
+'''
+    if hardware.get('pe_model'):
+        storage += f'''
+每核四个处理单元（PE）独立排队。每个 PE 含矩阵单元、向量单元和 256 KiB 寄存器。每个 PE 的 FP8 峰值为每周期 {hardware['pe_cube_flops_per_cycle']['fp8']:g} 次浮点运算。共享发射、加载、存储各占一个周期，寄存器读写各占一个周期。实际数据搬运按片上带宽另计。复合向量操作按主要执行单元归类，未单独校准的算子沿用整核效率假设。
+'''
+    if fp8:
+        cost = ('专家矩阵乘按每个 PE 的 M16、K128 分块周期串行累加，未再乘矩阵效率系数。'
+                if hardware.get('pe_model')=='ssm' else
+                f"专家矩阵乘采用配置的 FP8 峰值和 {hardware['cube_efficiency']:.0%} 的矩阵计算效率。")
+        storage += f"""
+主干和草稿的路由专家使用分组缩放格式，每 32 个值共享一个缩放因子。向量单元将 4 位权重展开为 8 位，矩阵单元用两个 8 位输入做乘法，按 32 位浮点数累加并转回 BF16。Gate、Up、Down 三个投影都走这条路径。主干直接保留分发来的 FP8 输入，草稿在接收端量化。SwiGLU 门控激活后再量化一次，主干每两个相邻分片交换 16 列 BF16 值，以凑齐缩放分组。
+
+{cost}仿真沿用原有双缓冲和尾块累加方法。每个向量处理单元转换 {fp8['convert_elements']} 个权重计 {fp8['convert_cycles']} 个周期，每个激活值量化计 {fp8['quant_ops_per_element']} 次等效操作。这里对齐了运算精度和数据量，未验证模型的数值输出。
 """
     explanation = f"""# WSE-lite 与 DeepInfer 950DT 的 B64 Decode 对比
 

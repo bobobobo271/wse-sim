@@ -1,0 +1,200 @@
+{
+  "layers": [
+    {
+      "layer": 0,
+      "events": 2488345,
+      "unit_counts": {
+        "SRAM": 382339,
+        "FrontEnd": 141674,
+        "TLSU.Load": 141674,
+        "CellReg": 1053168,
+        "Vec.FMA": 70944,
+        "TLSU.Store": 141674,
+        "Vec.INT": 134552,
+        "Cube": 312896,
+        "Vec.LNEXP": 8192
+      },
+      "busy_ticks": {
+        "SRAM": 509008270,
+        "FrontEnd": 5666960,
+        "TLSU.Load": 5666960,
+        "CellReg": 42126720,
+        "Vec.FMA": 2458003616,
+        "TLSU.Store": 5666960,
+        "Vec.INT": 918671264,
+        "Cube": 8649655936,
+        "Vec.LNEXP": 56688640
+      },
+      "queue_ticks": {
+        "SRAM": 1582781102,
+        "FrontEnd": 41505,
+        "TLSU.Load": 0,
+        "CellReg": 16887,
+        "Vec.FMA": 887549812,
+        "TLSU.Store": 80,
+        "Vec.INT": 181284386,
+        "Cube": 6489933308,
+        "Vec.LNEXP": 0
+      },
+      "full_width_stores": 125754,
+      "exclusive": true
+    },
+    {
+      "layer": 1,
+      "events": 2456722,
+      "unit_counts": {
+        "SRAM": 363173,
+        "FrontEnd": 139203,
+        "TLSU.Load": 139203,
+        "CellReg": 1054808,
+        "Vec.FMA": 68160,
+        "TLSU.Store": 139203,
+        "Vec.INT": 136812,
+        "Cube": 314240,
+        "Vec.LNEXP": 8192
+      },
+      "busy_ticks": {
+        "SRAM": 419908852,
+        "FrontEnd": 5568120,
+        "TLSU.Load": 5568120,
+        "CellReg": 42192320,
+        "Vec.FMA": 1922347584,
+        "TLSU.Store": 5568120,
+        "Vec.INT": 915567584,
+        "Cube": 7383734400,
+        "Vec.LNEXP": 56688640
+      },
+      "queue_ticks": {
+        "SRAM": 339229899,
+        "FrontEnd": 49790,
+        "TLSU.Load": 0,
+        "CellReg": 24406,
+        "Vec.FMA": 1257780244,
+        "TLSU.Store": 0,
+        "Vec.INT": 183563937,
+        "Cube": 6374217552,
+        "Vec.LNEXP": 1672704
+      },
+      "full_width_stores": 126659,
+      "exclusive": true
+    },
+    {
+      "layer": 2,
+      "events": 2679580,
+      "unit_counts": {
+        "SRAM": 407051,
+        "FrontEnd": 147670,
+        "TLSU.Load": 147670,
+        "CellReg": 1134032,
+        "Vec.INT": 163336,
+        "TLSU.Store": 147670,
+        "Vec.FMA": 78208,
+        "Cube": 317280,
+        "Vec.LNEXP": 8192
+      },
+      "busy_ticks": {
+        "SRAM": 669274620,
+        "FrontEnd": 5906800,
+        "TLSU.Load": 5906800,
+        "CellReg": 45361280,
+        "Vec.INT": 4146792208,
+        "TLSU.Store": 5906800,
+        "Vec.FMA": 2037171520,
+        "Cube": 10511009696,
+        "Vec.LNEXP": 266403840
+      },
+      "queue_ticks": {
+        "SRAM": 362443868,
+        "FrontEnd": 59021,
+        "TLSU.Load": 0,
+        "CellReg": 45836,
+        "Vec.INT": 6508871439,
+        "TLSU.Store": 40,
+        "Vec.FMA": 631625140,
+        "Cube": 9556610732,
+        "Vec.LNEXP": 0
+      },
+      "full_width_stores": 137302,
+      "exclusive": true
+    },
+    {
+      "layer": 3,
+      "events": 2460315,
+      "unit_counts": {
+        "SRAM": 375009,
+        "FrontEnd": 139928,
+        "TLSU.Load": 139928,
+        "CellReg": 1046592,
+        "Vec.INT": 140960,
+        "TLSU.Store": 139928,
+        "Vec.FMA": 65344,
+        "Cube": 308800,
+        "Vec.LNEXP": 8192
+      },
+      "busy_ticks": {
+        "SRAM": 554701174,
+        "FrontEnd": 5597120,
+        "TLSU.Load": 5597120,
+        "CellReg": 41863680,
+        "Vec.INT": 3062537344,
+        "TLSU.Store": 5597120,
+        "Vec.FMA": 1859517504,
+        "Cube": 7849143424,
+        "Vec.LNEXP": 266403840
+      },
+      "queue_ticks": {
+        "SRAM": 444826907,
+        "FrontEnd": 43119,
+        "TLSU.Load": 0,
+        "CellReg": 32014,
+        "Vec.INT": 2608099489,
+        "TLSU.Store": 72,
+        "Vec.FMA": 699430980,
+        "Cube": 5679516608,
+        "Vec.LNEXP": 0
+      },
+      "full_width_stores": 125192,
+      "exclusive": true
+    },
+    {
+      "layer": 4,
+      "events": 2485786,
+      "unit_counts": {
+        "SRAM": 377249,
+        "FrontEnd": 141537,
+        "TLSU.Load": 141537,
+        "CellReg": 1058696,
+        "Vec.FMA": 65408,
+        "TLSU.Store": 141537,
+        "Cube": 314240,
+        "Vec.INT": 141508,
+        "Vec.LNEXP": 8192
+      },
+      "busy_ticks": {
+        "SRAM": 564735744,
+        "FrontEnd": 5661480,
+        "TLSU.Load": 5661480,
+        "CellReg": 42347840,
+        "Vec.FMA": 1860003904,
+        "TLSU.Store": 5661480,
+        "Cube": 7949981824,
+        "Vec.INT": 3061137344,
+        "Vec.LNEXP": 266403840
+      },
+      "queue_ticks": {
+        "SRAM": 467399775,
+        "FrontEnd": 38852,
+        "TLSU.Load": 0,
+        "CellReg": 23790,
+        "Vec.FMA": 746745704,
+        "TLSU.Store": 0,
+        "Cube": 5425299636,
+        "Vec.INT": 1917754091,
+        "Vec.LNEXP": 0
+      },
+      "full_width_stores": 126625,
+      "exclusive": true
+    }
+  ],
+  "sha256": "310a450d0b3b59e406f7b776f3ba60c41ae79db2d77add493ce4266e6c0dde8b"
+}

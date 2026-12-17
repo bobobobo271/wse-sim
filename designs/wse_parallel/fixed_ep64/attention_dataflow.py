@@ -186,3 +186,26 @@ def full_scan_index_layout(bank, workspace_bytes, positions, prefix, *, tiled_sc
     if tiled_score:
         layout['score_head_weight_offsets'] = weights_offsets
     return layout
+
+
+def candidate_layout(bank, workspace_limit, staging_limit):
+    """Two independent M32 waves. Only the widened K64 slice is recycled."""
+    def reserve(base, sizes):
+        fields = {}
+        for name,size in sizes.items():
+            fields[name] = dict(offset=base,bytes=size)
+            base += align(size)
+        return fields,base
+
+    # A candidate block has 8 keys. Keep each block's explicit source ID.
+    r = 32
+    fields,end = reserve(bank['bank_required_bytes'],dict(
+        packed=r*128*68, query=r*32*128*2, weight=r*32*2,
+        block_ids=r*16*4, scores=r*128*4, local=r*128*8))
+    workspace,stride = reserve(0,dict(
+        residual=r*5120*8, widened=r*64*256, die=r*128*8, lists=6*512*8))
+    if end>bank['bank_stride_bytes'] or bank['bank_stride_bytes']+end>staging_limit:
+        raise ValueError('candidate buffers overlap live staging')
+    if 2*stride>workspace_limit:
+        raise ValueError('candidate buffers overlap combine workspace')
+    return dict(fields=fields,bank_end=end,workspace=workspace,workspace_stride=stride)

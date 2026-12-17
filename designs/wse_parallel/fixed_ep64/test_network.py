@@ -368,4 +368,94 @@ class Network(unittest.TestCase):
         a,b=self.scheduler(),self.scheduler(True)
         for s in [a,b]:s.tree([(39,199,521),(39,63*160+39,1053)],[Done(-1,333)],'tree',collective=True)
         self.assertEqual(dict(a.free),dict(b.free));self.assertEqual(dict(a.stats),dict(b.stats))
-if __name__=='__main__':unittest.main()
+
+
+class DirectDieIO(unittest.TestCase):
+    def scheduler(self):
+        from .network import enable_die_io
+        hw = dict(H,no_hbm=True,sram_Bps_per_core=220_000_000_000_000//136)
+        enable_die_io(hw)
+        return Scheduler(hw,False,'gap_backfill')
+
+    def test_all_core_routes_and_unchanged_external_network(self):
+        from comparison.topology import router
+        from .network import DIE_IO
+        s = self.scheduler()
+        for card in (0,63):
+            for i in range(136):
+                src = router(card,i)
+                for j in range(136):
+                    dst = router(card,j)
+                    if i//34==j//34:
+                        self.assertEqual(s.route(src,dst),path(src,dst))
+                    else:
+                        a,b = DIE_IO+src//40,DIE_IO+dst//40
+                        self.assertEqual(s.route(src,dst),((src,a),(a,b),(b,dst)))
+                for target in (card^1,card^32):
+                    dst = router(target,135-i)
+                    self.assertEqual(s.route(src,dst),path(src,dst))
+        self.assertEqual(s.transfer_plan(0,121)[1],220_000_000_000_000//136)
+
+    def test_concurrent_pairs_and_shared_link(self):
+        from .network import DIE_IO
+        s = self.scheduler()
+        self.assertEqual(s.link(DIE_IO,DIE_IO+3)[1:],(10**13,264))
+        for src,dst in ((0,120),(1,121),(2,80),(122,3)):
+            s.transfer(src,dst,520000,[],'test')
+        stats = s.stats
+        base = 'System/Cards/Card 0/Interdie/'
+        pair = stats[base+'Die 0 to Die 3']
+        self.assertEqual(pair['bytes'],2*640000)
+        # Queue counters include the source-to-interface flight.
+        access=s.hw['die_io_link_ticks']
+        self.assertGreater(pair['queue_ticks'],2*access)
+        for other in ('Die 0 to Die 2','Die 3 to Die 0'):
+            self.assertEqual(stats[base+other]['queue_ticks'],access)
+        self.assertFalse(any('/NoC/' in key for key in stats))
+
+    def test_distinct_sources_share_one_directed_edge(self):
+        s = self.scheduler()
+        messages = [(k,120+j,520000) for k in range(16) for j in range(2)]
+        links,span,payload,_,_ = s._make_tree_plan(messages,True,True)
+        self.assertEqual(len(links),19)
+        self.assertEqual(payload,16*520000)
+        edge, = [r for r in links if ' to Die ' in r[0]]
+        self.assertEqual(edge[4],16*640000)
+        from math import ceil
+        self.assertEqual(edge[5],ceil(16*640000*66e9/10e12))
+        self.assertEqual(span, max(r[5] for r in links)+330)
+
+    def test_native_equivalence_and_pair_saturation(self):
+        from importlib.util import find_spec
+        if not find_spec('comparison._native'):
+            self.skipTest('native scheduler not built')
+        from comparison._native import mesh_plan
+        s = self.scheduler()
+        for card in (0,31,63):
+            base = card*160
+            pairs = [(base+40*d+i,base+40*e+j,52*(i+1))
+                     for d in range(4) for e in range(4)
+                     for i in range(34) for j in (0,16,33)]
+            for mode in ((False,False),(True,False),(True,True)):
+                self.assertEqual(mesh_plan(s,pairs,*mode),s._make_tree_plan(pairs,*mode))
+        messages = [(k,120+k,520000) for k in range(16)]
+        _,span,_,_,_ = mesh_plan(s,messages,False,False)
+        self.assertEqual(span,67584+330)
+
+    def test_one_core_shares_access_across_destinations(self):
+        s = self.scheduler()
+        a = s.transfer(7,40,52000,[],'first')
+        b = s.transfer(7,80,52000,[],'second')
+        c = s.transfer(8,120,52000,[],'third')
+        self.assertGreater(b.end,a.end)
+        self.assertEqual(c.end,a.end)
+        rx = self.scheduler()
+        a = rx.transfer(40,7,52000,[],'first')
+        b = rx.transfer(80,7,52000,[],'second')
+        c = rx.transfer(120,8,52000,[],'third')
+        self.assertGreater(b.end,a.end)
+        self.assertEqual(c.end,a.end)
+
+
+if __name__=='__main__':
+    unittest.main()

@@ -8,15 +8,30 @@ from __future__ import annotations
 from collections import defaultdict
 from dataclasses import dataclass
 import math
+import os
 from functools import lru_cache
 
 from fast_runtime.fabric import at_clock, service_clock
 
 
-@dataclass(frozen=True, slots=True)
-class Done:
-    id: int
-    end: int
+if os.environ.get('WSE_NATIVE_SCHEDULER') == '1':
+    from ._native import Done
+else:
+    @dataclass(frozen=True, slots=True)
+    class Done:
+        id: int
+        end: int
+
+
+class TreeMessages(tuple):
+    """Frozen integer triples with a reusable hash for large, repeated trees."""
+    def __new__(cls, messages):
+        value = super().__new__(cls, map(tuple, messages))
+        value._hash = tuple.__hash__(value)
+        return value
+
+    def __hash__(self):
+        return self._hash
 
 
 class Scheduler:
@@ -31,14 +46,29 @@ class Scheduler:
         self.scheduling_policy = scheduling_policy
         from .reservations import Reservations
         self.reservations = Reservations(self.free) if scheduling_policy == 'gap_backfill' else None
+        self.native = None
+        if (self.reservations and hw.get('no_hbm') and
+                os.environ.get('WSE_NATIVE_SCHEDULER') == '1'):
+            from ._native import NativeReservations
+            self.reservations = self.native = NativeReservations(self.free)
+        self.pe_mode = hw.get('pe_model')
+        if self.pe_mode:
+            if self.native is None:
+                raise ValueError('PE4 requires native gap backfill')
+            self.native.enable_pe()
+        self.capture_cards = None  # None keeps generic capture callbacks unrestricted.
         self.count = 0
         self.stats = defaultdict(lambda: {"bytes": 0, "flops": 0, "busy_ticks": 0, "queue_ticks": 0, "events": 0})
         self.context = {}
         self.flow = 0
         self.sink = None
+        self.compact_sink = None
         self.capture_filter = None
         self.plans = {}
         self.server_port_legs = {}
+        self.tx_routes = {}
+        self.rx_routes = {}
+        self.bound_ports = {}
         self.return_switch_credits = {}
         self.adaptive_return_paths = dict(cross_server_transfers=0, rerouted_transfers=0,
                                           earlier_launch_ticks=0)
@@ -46,8 +76,8 @@ class Scheduler:
                                             earlier_launch_ticks=0, base_wait_ticks=0,
                                             selected_wait_ticks=0, wire_bytes=0)
         if hw.get('network_topology') == 'server8_mesh_router':
-            from fixed_ep64.network import path, link
-            self.route = path
+            from fixed_ep64.network import path, direct_path, link
+            self.route = direct_path if hw.get('interdie_topology')=='direct_full_mesh' else path
             self.link = lru_cache(maxsize=65536)(lambda a,b: link(self,a,b))
         else:
             from .topology import path
@@ -55,7 +85,30 @@ class Scheduler:
             self.link = lru_cache(maxsize=65536)(self.legacy_link)
         self.tree_plan_cache = None
         if hw.get('tree_plan_cache_entries'):
-            self.tree_plan_cache = lru_cache(maxsize=hw['tree_plan_cache_entries'])(self._make_tree_plan)
+            builder = self._make_tree_plan
+            if self.native is not None:
+                # Reuse small immutable trees across the 64 cards. Keep the
+                # configured LRU and its reported hit/miss counters intact.
+                plan = self._make_tree_plan
+                if hw.get('network_topology')=='server8_mesh_router':
+                    from ._native import mesh_plan
+                    from functools import partial
+                    plan = partial(mesh_plan,self)
+                cached = lru_cache(maxsize=16384)(plan)
+                # Bound fanouts separately so a wave of small packets cannot
+                # evict repeated multicast and projection plans.
+                medium = lru_cache(maxsize=2048)(plan)
+                wide = lru_cache(maxsize=96)(plan)
+                def builder(messages, broadcast, distinct_sources):
+                    build = (cached if len(messages) <= 32 else
+                             medium if len(messages) <= 256 else
+                             wide if len(messages) >= 1024 else plan)
+                    return build(messages, broadcast, distinct_sources)
+            self.tree_plan_cache = lru_cache(maxsize=hw['tree_plan_cache_entries'])(builder)
+
+    def tracing_card(self, card):
+        return (self.capture and self.context.get('iteration_id') == 1
+                and (self.capture_cards is None or card in self.capture_cards))
 
     def allocate(self, resource, ready, duration):
         """Reserve a constant-duration service; also used by the no-trace path."""
@@ -108,9 +161,22 @@ class Scheduler:
                 raise ValueError(f'HBM access in no-HBM mode: {name}')
             if resource.endswith('/MEM'):
                 resource = resource[:-3] + 'SRAM'
-        dependencies = tuple(d for d in dependencies if d is not None)
-        ready = max((d.end for d in dependencies), default=0)
         duration = max(1, math.ceil(ticks)) if resource else 0
+        capture = self.capture and self.context.get('iteration_id') == 1
+        if capture and self.capture_filter is not None and self.capture_cards is not None:
+            capture = self.capture_filter(resource,self.context,meta)
+        if self.pe_mode and resource and resource.endswith(('/Cube','/Vec')):
+            if calendar or nbytes:
+                raise ValueError((resource,name,calendar,nbytes))
+            return self.native.pe_event(self,resource,name,dependencies,duration,flops,not_before,meta,capture)
+        if self.native is not None and resource and not calendar and not capture:
+            return self.native.event(self,resource,dependencies,duration,nbytes,flops,not_before)
+        ready = 0
+        if capture:
+            dependencies = tuple(d for d in dependencies if d is not None)
+        for dep in dependencies:
+            if dep is not None and dep.end > ready:
+                ready = dep.end
         active = duration
         if resource and self.reservations:
             earliest = max(ready, not_before)
@@ -136,16 +202,25 @@ class Scheduler:
                 self.free[resource] = end
         if resource:
             s = self.stats[resource]
-            for k, v in (("bytes", nbytes), ("flops", flops), ("busy_ticks", active), ("queue_ticks", start-ready), ("events", 1)):
-                s[k] += v
+            s['bytes'] += nbytes
+            s['flops'] += flops
+            s['busy_ticks'] += active
+            s['queue_ticks'] += start-ready
+            s['events'] += 1
         i = self.count
         self.count += 1
-        if (self.capture and self.context.get('iteration_id') == 1
-                and (self.capture_filter is None or self.capture_filter(resource,self.context,meta))):
+        if capture and (self.capture_cards is not None or self.capture_filter is None
+                        or self.capture_filter(resource,self.context,meta)):
+            ids = [d.id for d in dependencies if d.id >= 0]
+            if self.compact_sink is not None:
+                self.compact_sink(resource,name,start,end,ready,i,nbytes,flops,ids,
+                    meta.get('vec_worker_ticks',self.context.get('vec_worker_ticks',())),
+                    meta.get('selected_kv_engram_alias',self.context.get('selected_kv_engram_alias')))
+                return Done(i,end)
             event = {"event_id": i, "resource": resource, "op_name": name,
                                 "start_tick": start, "end_tick": end, "ready_tick": ready,
                                 "active_ticks": active, "bytes": nbytes, "FLOPs": flops,
-                                "dependency_ids": [d.id for d in dependencies if d.id >= 0], **self.context, **meta,
+                                "dependency_ids": ids, **self.context, **meta,
                                 **({"calendar": calendar} if calendar else {})}
             if self.sink:
                 self.sink(event, self)
@@ -154,11 +229,22 @@ class Scheduler:
         return Done(i, end)
 
     def join(self, name, deps):
+        if not self.capture or self.capture_cards is not None:
+            # Card-filtered timelines omit logical joins but still reference their IDs.
+            ready = 0
+            for dep in deps:
+                if dep is not None and dep.end > ready:
+                    ready = dep.end
+            self.count += 1
+            return Done(self.count-1,ready)
         return self.event(name, None, deps)
 
     def memory(self, card, nbytes, deps, name, *, hbm=True, core=0, **meta):
         if not nbytes:
             return self.join(name, deps)
+        if (self.native is not None and not hbm and not self.tracing_card(card)
+                and not ('calendar' in meta or 'not_before' in meta or 'flops' in meta)):
+            return self.native.sram(self,card,core,nbytes,deps)
         base = f'System/Cards/Card {card}'
         if hbm:
             if self.hw.get('no_hbm'):
@@ -170,7 +256,8 @@ class Scheduler:
         else:
             key = f'{base}/Die {core//34}/Core {core}/SRAM'
             bw, first = self.hw['sram_Bps_per_core'], self.hw['sram_first_ticks']
-        return self.event(name, key, deps, ticks=first + math.ceil(nbytes*66e9/bw),
+        duration = first + math.ceil(nbytes*66e9/bw)
+        return self.event(name, key, deps, ticks=duration,
                           nbytes=nbytes, estimate_source='configured finite aggregate memory port', **meta)
 
     def legacy_link(self,a,b):
@@ -212,6 +299,8 @@ class Scheduler:
         # slowest credit window. Intermediate routers need no whole-message
         # store. Queue remains at source; arbitration is submission-order FIFO.
         # A common worst Calendar window bounds all shifted hop windows.
+        if not calendar and self.native is not None:
+            return self.native.window(links,ready,active,flight_overlap)
         if calendar:
             period = calendar[0]
             offsets = {offset % period for _,_,_,offset,_ in links}
@@ -235,13 +324,50 @@ class Scheduler:
         launch = max(ready,max(self.free[r]-o for r,_,_,o,_ in links))
         return launch,span_at(launch)
 
+    def _server_legs(self, source, target):
+        """Share the card-local parts of all eight equal-rate server routes."""
+        from fixed_ep64.network import EXTERNAL_PORTS, SPINE, GATE, SERVER_PORT, CARDS_PER_SERVER
+        links = self.transfer_plan(source,target)[0]
+        src, dst = source//160, target//160
+        i = next(i for i,hop in enumerate(links) if hop[1] == GATE+src)
+        assert links[i+3][2] == GATE+dst
+        # Sending depends on the source alone. Receiving offsets also
+        # depend on the source-to-spine flight, even for the same receiver.
+        tx_routes,rx_key = self.tx_routes.get(source),(target,links[i+2][3])
+        rx_routes = self.rx_routes.get(rx_key)
+        if tx_routes is None:
+            tx_routes = self.tx_routes[source] = {}
+            for port in range(EXTERNAL_PORTS):
+                spine = SPINE+port//4
+                tx = SERVER_PORT+src//CARDS_PER_SERVER*EXTERNAL_PORTS+port
+                hops = links[:i]
+                for j,(a,b) in enumerate(((GATE+src,tx),(tx,spine)),i):
+                    key,_,flight = self.link(a,b)
+                    assert flight == links[j][4]
+                    hops.append((key,a,b,links[j][3],flight))
+                tx_routes.setdefault(spine,[]).append((port,hops))
+        if rx_routes is None:
+            rx_routes = self.rx_routes[rx_key] = {}
+            for port in range(EXTERNAL_PORTS):
+                spine = SPINE+port//4
+                rx = SERVER_PORT+dst//CARDS_PER_SERVER*EXTERNAL_PORTS+port
+                hops = []
+                for j,(a,b) in enumerate(((spine,rx),(rx,GATE+dst)),i+2):
+                    key,_,flight = self.link(a,b)
+                    assert flight == links[j][4]
+                    hops.append((key,a,b,links[j][3],flight))
+                rx_routes.setdefault(spine,[]).append((port,hops+links[i+4:]))
+        return {spine:(tx_routes[spine],rx_routes[spine]) for spine in tx_routes}
+
     def server_port_pair(self, source, target, ready, active, latest, rate, flight_overlap):
         """Find the earliest fixed-duration circuit using independent TX and RX indices."""
-        from fixed_ep64.network import EXTERNAL_PORTS, SPINE
-
         key = source,target
         groups = self.server_port_legs.get(key)
+        if groups is None and self.native is not None and self.hw.get('network_topology') == 'server8_mesh_router':
+            groups = self._server_legs(source,target)
+            self.server_port_legs[key] = groups
         if groups is None:
+            from fixed_ep64.network import EXTERNAL_PORTS, SPINE
             groups = {}
             for port in range(EXTERNAL_PORTS):
                 links, bw, overlap = self.transfer_plan(source,target,port)
@@ -253,6 +379,12 @@ class Scheduler:
                 receiving.append((port,links[split:]))
             self.server_port_legs[key] = groups
         balance = self.hw.get('moe_balance_server_ports', False)
+
+        if self.native is not None and not balance:
+            plans = self.bound_ports.get(key)
+            if plans is None:
+                plans = self.bound_ports[key] = self.native.bind_ports(groups)
+            return self.native.port_pair(plans,ready,active,latest,flight_overlap)
 
         def earliest(legs, when, outgoing):
             candidates = []
@@ -330,11 +462,21 @@ class Scheduler:
                       estimate_source='burst ingress credit partition and independent cut-through legs')
         name = 'moe.peer_return_transfer'
 
+        untraced = self.native is not None and (
+            not self.capture or self.context.get('iteration_id') != 1 or
+            (self.hw.get('network_topology') == 'server8_mesh_router' and
+             not self.tracing_card(source//160) and not self.tracing_card(target//160)
+             and not meta.get('target_routers')))
+
         def issue(hops, started, parents, leg, ingress_credit=None):
             ends = []
             for i,(key,a,b,offset,flight) in enumerate(hops):
                 edge_deps = (*parents,ingress_credit) if i==len(hops)-1 and ingress_credit else parents
                 head = started+offset
+                if untraced:
+                    duration = active if flight_overlap else active+flight
+                    ends.append(self.native.event(self,key,edge_deps,duration,wire,0,head))
+                    continue
                 ends.append(self.event(name,key,edge_deps,not_before=head,
                                        ticks=active+(0 if flight_overlap else flight),nbytes=wire,
                                        switch_leg=leg,modeled_link=[a,b],stream_launch_tick=started,
@@ -414,7 +556,12 @@ class Scheduler:
                     start,pair = self.server_port_pair(source,target,ready,active,launch,bottleneck,flight_overlap)
                     if pair is not None:
                         selected = pair if pair[0]!=pair[1] else pair[0]
-                        links = self.transfer_plan(source,target,selected)[0]
+                        if self.native is None:
+                            links = self.transfer_plan(source,target,selected)[0]
+                        else:
+                            from fixed_ep64.network import SPINE
+                            tx,rx = self.server_port_legs[source,target][SPINE+pair[0]//4]
+                            links = tx[pair[0]%4][1] + rx[pair[1]%4][1]
                         launch, span = start, active
             else:
                 for port in range(EXTERNAL_PORTS):
@@ -520,7 +667,19 @@ class Scheduler:
     def _commit_transfer(self, links, ready, launch, span, flight_overlap, transfer,
                          source, target, nbytes, wire, deps, name, calendar, bottleneck, meta,
                          *, source_retirement=False):
-        if not self.capture or self.context.get('iteration_id') != 1:
+        capture = self.capture and self.context.get('iteration_id') == 1
+        # In this topology unicast visits only the endpoint cards and the fabric.
+        if self.native is not None and (not capture or (
+                self.hw.get('network_topology') == 'server8_mesh_router'
+                and not self.tracing_card(source//160) and not self.tracing_card(target//160)
+                and not meta.get('target_routers'))):
+            # Captured links measure queue time from the producer, even if
+            # the receiver imposes a later launch via the head gate.
+            if capture:
+                ready = max((d.end for d in deps),default=0)
+            return self.native.transfer(self,links,ready,launch,span,flight_overlap,wire,
+                                        source_retirement,capture)
+        if not capture:
             end=0
             first_event = self.count
             for resource,a,b,o,flight in links:
@@ -685,20 +844,38 @@ class Scheduler:
         if self.tree_plan_cache is None:
             links,service_span,payload,first_node,last_node = self._make_tree_plan(messages,broadcast,distinct_sources)
         else:
-            links,service_span,payload,first_node,last_node = self.tree_plan_cache(tuple(map(tuple,messages)),broadcast,distinct_sources)
+            key = messages if isinstance(messages,TreeMessages) else tuple(map(tuple,messages))
+            links,service_span,payload,first_node,last_node = self.tree_plan_cache(key,broadcast,distinct_sources)
         if not links:
             return self.join(name+'.local',deps)
-        ready=max((d.end for d in deps),default=0)
-        start=max(ready,max(self.free[key] for key,*_ in links))
+        ready = 0
+        for dep in deps:
+            if dep.end > ready:
+                ready = dep.end
         calendar=(self.hw['calendar_period_ticks'],0,self.hw['calendar_open_ticks']) if collective else None
-        span=service_span
-        if calendar:span=at_clock(service_clock(start,calendar)+span,calendar)-start
-        if self.reservations:
+        capture=self.capture and self.context.get('iteration_id')==1
+        native_tree = self.native is not None and (not capture or (
+            self.hw.get('network_topology')=='server8_mesh_router'
+            and not self.tracing_card(first_node//160)
+            and self.native.on_card(links,first_node//160)))
+        if native_tree and not calendar:
+            self.flow+=1
+            return self.native.reserve_tree(self,links,ready,service_span,capture)
+        if not self.reservations:
+            start=max(ready,max(self.free[link[0]] for link in links))
+            span=at_clock(service_clock(start,calendar)+service_span,calendar)-start if calendar else service_span
+        elif self.native is not None:
+            if calendar:
+                start,span=self.native.calendar_tree(links,ready,service_span,calendar[0],calendar[2])
+            else:
+                start,span=self.native.window(links,ready,service_span,True,True)
+        else:
             def span_at(t):
                 return at_clock(service_clock(t,calendar)+service_span,calendar)-t if calendar else service_span
             start,span=self.common_window(ready,[(key,0,0) for key,*_ in links],span_at)
         self.flow+=1;transfer=self.flow;ends=[]
-        capture=self.capture and self.context.get('iteration_id')==1
+        if native_tree:
+            return self.native.tree(self,links,ready,start,span,capture)
         for key,a,b,n,wire,service in links:
             if capture:
                 ends.append(self.event(name,key,deps,not_before=start,ticks=span,nbytes=wire,

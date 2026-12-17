@@ -82,6 +82,7 @@ class NoHBMServices(unittest.TestCase):
                 w.pipeline_layout = bank_layout(8_000_000)
                 fields,stride = compact_panel_fields(w.pipeline_layout)
                 w.panel_cache_layout = {'bank_bytes':stride}
+                w.draft_panel_layout = None
                 bank = 1
                 if region == 'attention_tail':
                     layout = early_panel_layout(attention_bank_layout(),MXFP8_HIDDEN_ROW,balanced=True)
@@ -116,6 +117,66 @@ class NoHBMServices(unittest.TestCase):
                 self.assertLessEqual(max(e['end_tick'] for e in ready),min(e['start_tick'] for e in reads))
                 self.assertLessEqual(max(e['end_tick'] for e in reads),min(e['start_tick'] for e in writes))
                 self.assertEqual(done.end,max(e['end_tick'] for e in writes))
+
+    def test_fp8_swiglu_ownership_tail_and_dependencies(self):
+        for layer in (2,40):
+            s = self.scheduler(True,routed_expert_fp8=dict(quant_ops_per_element=6),
+                               nohbm_expert_down_m16_tail=True)
+            s.context.update(layer_id=layer)
+            w = NoHBMWorkload.__new__(NoHBMWorkload)
+            w.s, w.h = s,s.hw
+            w.direct_hbm = SramBacking(s)
+            w.ledger = defaultdict(lambda:dict(FLOPs=0,logical_bytes=0,calls=0))
+            w.balance_expert_columns = True
+            w.pipeline_layout = bank_layout(8_000_000)
+            fields,stride = compact_panel_fields(w.pipeline_layout)
+            w.panel_cache_layout = w.draft_panel_layout = {'bank_bytes':stride}
+            done = w.multicast_expert_activation(0,5,1,13,[Done(-1,1000)])
+            def events(op):
+                return [e for e in s.events if e['op_name']=='expert.'+op]
+            boundary = events('swiglu_boundary.sram_write')
+            self.assertEqual(sum(e['bytes'] for e in boundary),13*8*16*2 if layer<40 else 0)
+            reads = events('swiglu_mxfp8_pack.read')
+            if boundary:
+                self.assertGreaterEqual(min(e['start_tick'] for e in reads),max(e['end_tick'] for e in boundary))
+            self.assertEqual(sum(e['bytes'] for e in reads),13*2304*2)
+            writes = events('local_intermediate_multicast.sram_write')
+            self.assertEqual(len(writes),16)
+            self.assertEqual({e['bytes'] for e in writes},{13*2304*33//32})
+            cols = writes[0]['output_columns_by_source']
+            self.assertEqual(sorted(col for _,parts in cols for start,n,_ in parts
+                                    for col in range(start,start+n)),list(range(2304)))
+            self.assertTrue(all(start%32==n%32==0 for _,parts in cols for start,n,_ in parts))
+            pad = events('down.mxfp8_zero_pad')
+            self.assertEqual(len(pad),16)
+            self.assertEqual({e['bytes'] for e in pad},{3*2304*33//32})
+            self.assertEqual(done.end,max(e['end_tick'] for e in pad))
+
+    def test_fp8_target_keeps_packed_input_and_draft_quantizes_locally(self):
+        for layer in (0,40):
+            s = self.scheduler(True,routed_expert_fp8=dict(quant_ops_per_element=6),
+                               expert_bf16_m16_tail=True)
+            s.context.update(layer_id=layer)
+            w = NoHBMWorkload.__new__(NoHBMWorkload)
+            w.s,w.h = s,s.hw
+            w.ledger = defaultdict(lambda:dict(FLOPs=0,logical_bytes=0,calls=0))
+            w.pipeline_layout = bank_layout(8_000_000)
+            w.fp8_spools = {} if layer<40 else None
+            storage = SramBacking(s)
+            s.direct_read = storage.read
+            storage.expert_inboxes[0] = (GROUPS[0][0],4096,64*BF16_HIDDEN_ROW)
+            fields,stride = compact_panel_fields(w.pipeline_layout)
+            base = stride+fields['input_bf16']['offset']
+            scratch = stride+fields['down_accumulator_fp32']['offset']
+            w.expert_input(0,0,9,[Done(-1,123)],False,expert_buffer_bank=1,
+                           packed_input_offset=scratch if layer<40 else base,
+                           bf16_input_offset=base if layer<40 else scratch)
+            self.assertNotIn('expert.mxfp8_unpack',w.ledger)
+            self.assertEqual('expert.draft_mxfp8_pack' in w.ledger,layer>=40)
+            pads = [e for e in s.events if e['op_name']=='expert.mxfp8_zero_pad']
+            self.assertEqual(len(pads),16)
+            self.assertEqual({e['bytes'] for e in pads},{7*MXFP8_HIDDEN_ROW})
+            self.assertEqual({e['staging_offset_bytes'] for e in pads},{base+9*MXFP8_HIDDEN_ROW})
 
     def test_l2_cold_restore_admits_between_engram_waves(self):
         s = self.scheduler(True)

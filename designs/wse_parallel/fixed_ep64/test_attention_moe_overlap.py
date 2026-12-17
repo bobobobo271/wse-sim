@@ -23,6 +23,37 @@ def make_workload(*,batch=512,**config):
 
 
 class AttentionMoEOverlapTest(unittest.TestCase):
+    def test_fp8_routed_cube_work_rate_and_scaled_operands(self):
+        import math
+        w = make_workload(expert_balanced_columns=True,expert_bf16_m16_tail=True,
+                          nohbm_expert_down_m16_tail=True,
+                          routed_expert_fp8=dict(convert_elements=1024,convert_cycles=19))
+        w.s.context['expert_group'] = 0
+        ready = w.s.event('fixture.activation',None)
+        for op in ('expert.gate','expert.up','expert.down'):
+            w._panel_gemm(0,op,'fixture',[(0,32,ready),(1,15,ready)])
+        rate = w.h['cube_flops_per_s_per_core']['fp8']*w.h['cube_efficiency']
+        spans,widths,observed = set(),set(),set()
+        for event in w.s.events:
+            if event['op_name'].endswith('.panel_accumulate'):
+                k,n = event['k_size'],event['n_size']
+                m = event.get('physical_m_rows',32)
+                spans.add(k)
+                widths.add(n)
+                observed.add(event['op_name'])
+                self.assertEqual((event['lhs_dtype'],event['rhs_dtype'],event['accumulator_dtype']),
+                                 ('e4m3+e8m0','e4m3+e8m0','fp32'))
+                self.assertEqual(event['FLOPs'],2*m*k*n)
+                self.assertEqual(event['end_tick']-event['start_tick'],
+                                 640*(k//128)+math.ceil(2*m*k*n*66e9/rate))
+            elif event['op_name'].endswith('.panel_a_read'):
+                self.assertEqual(event['bytes'],event.get('physical_m_rows',32)*event['k_size']*33//32)
+            elif event['op_name'].endswith('.panel_b_ready'):
+                self.assertEqual(event['bytes'],event['n_size']*event['k_size']*33//32)
+        self.assertEqual(spans,{256,512})
+        self.assertEqual(widths,{16,64})
+        self.assertEqual(len(observed),3)
+
     def test_bf16_activation_prefetch_releases_two_operand_slots_in_order(self):
         runs = []
         for enabled in (False,True):
@@ -50,6 +81,11 @@ class AttentionMoEOverlapTest(unittest.TestCase):
                 self.assertIn(cubes[index-2]['event_id'],read['dependency_ids'])
                 self.assertLessEqual(cubes[index-2]['end_tick'],read['start_tick'])
             if index:
+                if index%10:
+                    self.assertIn(cubes[index-1]['event_id'],cube['dependency_ids'])
+                else:
+                    self.assertTrue(any(events[dep]['op_name']=='expert.gate.output_write'
+                                        for dep in cube['dependency_ids']))
                 self.assertLessEqual(cubes[index-1]['end_tick'],cube['start_tick'])
                 overlapping += read['start_tick']<cubes[index-1]['end_tick']
         self.assertGreater(overlapping,0)

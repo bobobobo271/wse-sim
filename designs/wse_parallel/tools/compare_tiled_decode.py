@@ -21,7 +21,9 @@ from fixed_ep64.attention_moe_overlap import AttentionMoEOverlapWorkload
 def resource_utilization(scheduler, model_ticks):
     """Report directional wire-rate use and reserved link time separately."""
     links = {}
-    unit_busy = dict.fromkeys(('Cube','Vec'),0)
+    from fixed_ep64.pe4 import SHARED, PRIVATE
+    pe = scheduler.hw.get('pe_model')
+    unit_busy = dict.fromkeys(SHARED+PRIVATE if pe else ('Cube','Vec'),0)
     peak_unit = dict.fromkeys(unit_busy, (0, ''))
     for key, stat in scheduler.stats.items():
         unit = key.rsplit('/',1)[-1]
@@ -34,7 +36,7 @@ def resource_utilization(scheduler, model_ticks):
         if 'Shared Port' in key:
             family = 'server_shared_port'
         elif '/Interdie/' in key:
-            family = 'interdie'
+            family = 'die_io' if ' IO R' in key else 'interdie'
         elif '/NoC/' in key:
             family = 'noc'
         elif '/Mesh/' in key:
@@ -50,6 +52,8 @@ def resource_utilization(scheduler, model_ticks):
         links.setdefault(family,[]).append(row)
     cards = scheduler.hw['cards']
     units = {'Cube':cards*128,'Vec':cards*136}
+    if pe:
+        units={k:cards*136*(4 if k in PRIVATE else 1) for k in unit_busy}
     shared_ports = links.get('server_shared_port', [])
     direction_bytes = Counter()
     for row in shared_ports:
@@ -157,7 +161,97 @@ def run(reference, case, output, capture_card0=False, ssm_vector=None, combine_t
         nohbm_kv_reuse_engram_sram=False, nohbm_l2_split_qk=False, nohbm_l2_early_current_kv=False,
         nohbm_l2_gather_rows=512, nohbm_die_expand_swa=False, nohbm_index_topk_per_die=False,
         nohbm_l2_restore_chunk_rows=4096, nohbm_l2_restore_after_engram_waves=None,
-        nohbm_l2_restore_pages_per_io=1, tail_capture_cards=(), nohbm_l2_restore_defer_replicas=False):
+        nohbm_l2_restore_pages_per_io=1, tail_capture_cards=(), nohbm_l2_restore_defer_replicas=False,
+        probe_attention=False, layer_weight_reuse=False, early_qb=False, full_placement=False,
+        reuse_index_groups=False, ring_multicast=False, short_index_merge=False,
+        draft_panels=False, draft_ring=False, probe_draft=False,
+        candidate_banks=False, later_kv_fanout=False, early_up_reuse=False,
+        candidate_replicas=False,candidate_prefetch=False,overlap_queries=False,probe_candidates=False,pin_kv_layout=False,
+        prefetch_weights=False,probe_window=None,weight_chunk_bytes=0,kv_handoff=None,
+        stream_expert_inputs=False,expert_unpack_rows=0,
+        prefetch_late_weights=False,independent_weight_packets=False,die_projection_layers=(),
+        draft_weight_prefetch=False,target_expert_a_prefetch=False,
+        refresh_kv_pipeline=False,request_rings=False,reuse_ring_late=False,draft_ring_late=False,die_io_full_mesh=False,deepinfer_expert_fp8=None,port_gbps=None,pe_model=None):
+    if die_io_full_mesh and no_hbm is None:
+        raise ValueError('die I/O full mesh requires no HBM')
+    if draft_weight_prefetch and not (full_step and draft_panels and layer_weight_reuse
+                                      and weight_chunk_bytes and (probe_draft or not (probe_attention or probe_window or probe_candidates))):
+        raise ValueError('draft prefetch requires the full draft path and packetized layer staging')
+    if die_projection_layers and not (no_hbm and attention_wo_b_split_k and attention_owner_projection
+            and nohbm_coalesced_output and not nohbm_die_output_reduce and (full_step or full_placement)
+            and set(die_projection_layers)<=set(range(5,43))-set(nohbm_wo_b_column_shards)):
+        raise ValueError('die projection requires distinct layers 5-42 and coalesced owner reduction')
+    if independent_weight_packets and not prefetch_late_weights:
+        raise ValueError('independent packets require --prefetch-late-weights')
+    if prefetch_late_weights and not prefetch_weights:
+        raise ValueError('late or per-core prefetch requires --prefetch-weights')
+    if expert_unpack_rows and (not stream_expert_inputs or expert_unpack_rows not in (4,8,16)):
+        raise ValueError('expert row chunks require streamed inputs and a 4, 8 or 16 row conversion')
+    if stream_expert_inputs and not (no_hbm and fp8_dispatch and moe_receiver_append
+            and nohbm_expert_inbox and expert_decoded_panels and not moe_separate_expert_staging
+            and not expert_mx_profile and not moe_expert_wave_interleave and case=='matmul'):
+        raise ValueError('expert input streaming needs the no-HBM analytical panel path and FP8 inboxes')
+    if kv_handoff and not (no_hbm and reuse_index_groups and ring_multicast and not nohbm_die_expand_swa):
+        raise ValueError('early KV bank release requires packed sliding windows and versioned KV')
+    if weight_chunk_bytes and not (layer_weight_reuse and weight_chunk_bytes>0):
+        raise ValueError('packetized weight movement requires per-layer weight staging')
+    if probe_window and (not full_step or not reuse_index_groups or not layer_weight_reuse
+                         or probe_draft or probe_candidates or probe_attention):
+        raise ValueError('target window needs a full-layout versioned no-HBM workload')
+    if probe_window:
+        from tools.probe_attention import validate_window
+        validate_window(*probe_window)
+    if prefetch_weights and not (layer_weight_reuse and moe_router_split_k and full_step and not probe_attention
+                                 and not probe_draft and weight_chunk_bytes):
+        raise ValueError('weight prefetch requires packet transfers, split router and continuous target layers')
+    if pin_kv_layout and not nohbm_kv_reuse_engram_sram:
+        raise ValueError('fixed placement needs shared projection SRAM')
+    if probe_candidates and (not full_step or not candidate_banks or probe_attention or probe_draft):
+        raise ValueError('candidate replay requires a full layout with candidate banks and no other probe')
+    if overlap_queries and (early_qb or not candidate_banks):
+        raise ValueError('selective query overlap requires candidate banks and disables blanket early Q_b')
+    if (candidate_replicas or candidate_prefetch) and not (candidate_banks and index_full_scan_two_banks
+            and nohbm_rightsize_workspace and not nohbm_archive_inactive_kv and (full_step or full_placement)):
+        raise ValueError('candidate gather requires full B64 layout and direct two-bank scans')
+    if early_up_reuse and not (no_hbm and expert_up_panel_cache and moe_early_expert_tile
+                               and expert_mx_profile is None and expert_decoded_panels):
+        raise ValueError('early up reuse needs a dedicated up cache and early expert tiles')
+    if refresh_kv_pipeline and not (later_kv_fanout and candidate_banks and attention_stream_kv_queries
+                                    and index_full_scan_two_banks and nohbm_die_selected_kv and ring_multicast):
+        raise ValueError('KV refresh requires two-query scans, candidate banks, die storage, fanout and rings')
+    if request_rings and not (reuse_index_groups and ring_multicast):
+        raise ValueError('per-request multicast requires retained selections and rings')
+    if reuse_ring_late and not (reuse_index_groups and ring_multicast and not nohbm_die_expand_swa):
+        raise ValueError('front scheduling requires a packed history ring')
+    if draft_ring_late and not draft_ring:
+        raise ValueError('late draft scheduling requires a draft ring')
+    if later_kv_fanout and not reuse_index_groups:
+        raise ValueError('later fanout requires index group reuse')
+    if candidate_banks and not (short_index_merge and decode_layer_wave_handoff and moe_return_source_sram
+                                and moe_early_expert_index and swa_prefetch_history):
+        raise ValueError('candidate banks require short merge and disjoint wave, return and early expert staging')
+    if draft_panels and not (no_hbm and case=='matmul' and expert_decoded_panels
+            and expert_mx_profile is None and nohbm_expert_inbox):
+        raise ValueError('draft panels need no-HBM analytical panel matmul, decoded panels and expert inboxes')
+    if draft_ring and not (no_hbm and ring_multicast and not nohbm_archive_inactive_kv):
+        raise ValueError('draft multicast needs all 43 resident rings and ring multicast')
+    if probe_draft and (not full_step or no_hbm is None or probe_attention):
+        raise ValueError('draft probe needs the full no-HBM layout and all draft routes')
+    if short_index_merge and not (no_hbm and nohbm_direct_index and index_hierarchical_topk and index_prefix_merge):
+        raise ValueError('short index requires hierarchical direct reduction and private keys')
+    if reuse_index_groups and not (no_hbm and nohbm_early_selected_kv and nohbm_compact_expanded_kv
+            and not nohbm_kv_fill_fanout and not nohbm_read_retained_kv_in_place):
+        raise ValueError('index group reuse needs separate compact and die-local buffers')
+    if ring_multicast and not (no_hbm and nohbm_die_swa and swa_prefetch_history):
+        raise ValueError('ring multicast needs the full SWA snapshot')
+    if probe_attention and (not full_step or no_hbm is None):
+        raise ValueError('attention probe needs the full no-HBM layout')
+    if full_placement and (no_hbm is None or nohbm_archive_inactive_kv):
+        raise ValueError('full placement requires full history')
+    if layer_weight_reuse and not (no_hbm and nohbm_per_core_weight_staging):
+        raise ValueError('layer weight reuse needs no HBM and per-core staging')
+    if early_qb and no_hbm is None:
+        raise ValueError('early Q projection requires no HBM')
     if tail_capture_cards and (not capture_card0 or full_step or len(tail_capture_cards) != num_layers
                                or any(not 0 <= card < 64 for card in tail_capture_cards)):
         raise ValueError('tail capture needs one card per layer in addition to the normal capture')
@@ -210,8 +304,9 @@ def run(reference, case, output, capture_card0=False, ssm_vector=None, combine_t
     if nohbm_expert_activation_multicast and (no_hbm is None or case!='matmul'
             or not expert_decoded_panels):
         raise ValueError('expert activation multicast requires no HBM and decoded-panel staging')
-    if nohbm_expert_a_prefetch and (no_hbm is None or case!='matmul' or expert_mx_profile is not None):
-        raise ValueError('expert activation panel prefetch requires the no-HBM BF16 panel path')
+    if (nohbm_expert_a_prefetch or target_expert_a_prefetch) and (
+            no_hbm is None or case!='matmul' or expert_mx_profile is not None):
+        raise ValueError('expert activation panel prefetch requires the no-HBM analytical panel path')
     if expert_up_panel_cache:
         h['expert_up_panel_cache']=True
     if expert_prefetch_panel_weights:
@@ -224,11 +319,11 @@ def run(reference, case, output, capture_card0=False, ssm_vector=None, combine_t
         h['expert_pair_wait_ticks'] = expert_pair_wait_us*66_000
     if expert_bf16_m16_tail:
         if case!='matmul' or expert_mx_profile is not None:
-            raise ValueError('M16 tail experiment requires the BF16 panel path')
+            raise ValueError('M16 tail experiment requires the analytical panel path')
         h['expert_bf16_m16_tail'] = True
     if nohbm_expert_down_m16_tail:
         if no_hbm is None or case!='matmul' or expert_mx_profile is not None:
-            raise ValueError('M16 down tail requires the no-HBM BF16 panel path')
+            raise ValueError('M16 down tail requires the no-HBM analytical panel path')
         h['nohbm_expert_down_m16_tail'] = True
     if expert_balanced_columns:
         if case != 'matmul':
@@ -579,6 +674,22 @@ def run(reference, case, output, capture_card0=False, ssm_vector=None, combine_t
             assert group['retired_vector_blocks'] == 4*len(group['chain_samples'])
             cfg[f'native_{fmt}_e8m0_cycles'] = max(x['cycles'] for x in group['chain_samples'])
         cfg['native_e8m0_probe_sha256'] = hashlib.sha256(native_bytes).hexdigest()
+    if deepinfer_expert_fp8 is not None:
+        if not (case=='matmul' and no_hbm and fp8_dispatch and nohbm_expert_inbox
+                and expert_decoded_panels and stream_expert_inputs and nohbm_expert_activation_multicast
+                and expert_mx_profile is None and ssm_vector and (not full_step or draft_panels)):
+            raise ValueError('FP8 routed experts require streamed no-HBM panels and activation multicast')
+        fp8_probe_bytes = deepinfer_expert_fp8.read_bytes()
+        conversion = json.loads(fp8_probe_bytes)
+        if (conversion['clock_hz']!=h['core_hz'] or conversion['convert_elements']!=1024
+                or conversion['convert_fp4_fp8_cycles']<=0):
+            raise ValueError('incompatible FP4 to FP8 vector calibration')
+        # Leave the generic (non-routed) FP4 operator settings unchanged.
+        h['routed_expert_fp8'] = dict(projections=['gate','up','down'], storage='mxfp4',
+            lhs='mxfp8', rhs='mxfp8', accumulator='fp32', output='bf16', scale_block=32,
+            convert_elements=conversion['convert_elements'], convert_cycles=conversion['convert_fp4_fp8_cycles'],
+            probe_sha256=hashlib.sha256(fp8_probe_bytes).hexdigest(), quant_ops_per_element=6,
+            cube_model='configured FP8 peak and efficiency with existing K128 launch and M16 tail')
     if expert_mx_profile is not None:
         mx_bytes = expert_mx_profile.read_bytes()
         mx = json.loads(mx_bytes)
@@ -641,10 +752,16 @@ def run(reference, case, output, capture_card0=False, ssm_vector=None, combine_t
         raise ValueError('expanded KV needs no HBM, die-local packed KV, and one to eight resident waves')
     if nohbm_compact_expanded_kv and not nohbm_expanded_kv_waves:
         raise ValueError('compact placement requires resident expanded KV waves')
-    if nohbm_kv_reuse_engram_sram and (no_hbm is None or full_step or num_layers!=5
-            or not (nohbm_compact_expanded_kv and nohbm_l2_query_pipeline and nohbm_engram_projection_sram)
-            or nohbm_expanded_kv_waves!=8):
-        raise ValueError('Engram SRAM reuse requires eight expanded KV waves in the no-HBM front-five run')
+    if nohbm_kv_reuse_engram_sram:
+        if not (no_hbm and num_layers==5 and nohbm_compact_expanded_kv
+                and nohbm_l2_query_pipeline and nohbm_engram_projection_sram
+                and (not nohbm_expanded_kv_wave_ids or 0 in nohbm_expanded_kv_wave_ids)):
+            raise ValueError('Engram space sharing requires projection SRAM and expanded wave zero')
+        if full_step or full_placement:
+            if not (reuse_index_groups and engram_prefetch and nohbm_engram_coalesced_input):
+                raise ValueError('full Engram reuse requires versioned selections and coalesced input')
+        elif nohbm_expanded_kv_waves!=8:
+            raise ValueError('standalone Engram reuse requires eight expanded waves')
     if nohbm_expanded_kv_wave_ids and (not nohbm_compact_expanded_kv
             or len(set(nohbm_expanded_kv_wave_ids)) != nohbm_expanded_kv_waves
             or len(nohbm_expanded_kv_wave_ids) != nohbm_expanded_kv_waves
@@ -673,7 +790,7 @@ def run(reference, case, output, capture_card0=False, ssm_vector=None, combine_t
         raise ValueError('in-place L2 retained KV reads require compact per-query KV')
     if nohbm_l2_split_qk and not (nohbm_l2_query_pipeline and nohbm_expanded_kv_waves):
         raise ValueError('split L2 QK requires the per-query pipeline and expanded KV')
-    if nohbm_l2_early_current_kv and not (nohbm_kv_reuse_engram_sram and nohbm_l2_share_expansion):
+    if nohbm_l2_early_current_kv and not (nohbm_kv_reuse_engram_sram and nohbm_expanded_kv_waves==8 and nohbm_l2_share_expansion):
         raise ValueError('early L2 current KV requires all eight expanded KV waves and shared expansion')
     if nohbm_l2_share_expansion and (not (nohbm_l2_query_pipeline and nohbm_compact_expanded_kv
             and nohbm_expanded_kv_waves) or nohbm_l2_direct_owner_gather):
@@ -682,7 +799,7 @@ def run(reference, case, output, capture_card0=False, ssm_vector=None, combine_t
             nohbm_l2_share_expansion_rows!=512 and not nohbm_l2_share_expansion):
         raise ValueError('L2 shared expansion chunks require a supported row count with shared expansion')
     if nohbm_l2_gather_rows not in (32,64,128,256,512) or (nohbm_l2_gather_rows!=512 and not (
-            nohbm_kv_reuse_engram_sram and nohbm_l2_share_expansion
+            nohbm_kv_reuse_engram_sram and nohbm_expanded_kv_waves==8 and nohbm_l2_share_expansion
             and nohbm_l2_gather_rows%nohbm_l2_share_expansion_rows==0)):
         raise ValueError('L2 segmented gathers require eight expanded waves and aligned expansion chunks')
     if nohbm_weight_staging_bytes is not None and (no_hbm is None or not 0<=nohbm_weight_staging_bytes<=2_000_000):
@@ -750,7 +867,8 @@ def run(reference, case, output, capture_card0=False, ssm_vector=None, combine_t
         raise ValueError('L2 die-local K requires the coalesced owner exchange and exclusive L2 projection placement')
     if nohbm_wo_b_column_shards and (no_hbm is None or not (
             attention_wo_b_split_k and attention_owner_projection and nohbm_coalesced_output)
-            or nohbm_die_output_reduce or any(layer not in range(num_layers) for layer in nohbm_wo_b_column_shards)):
+            or nohbm_die_output_reduce or any(layer not in range(num_layers)
+                                      for layer in nohbm_wo_b_column_shards)):
         raise ValueError('column-sharded projection requires no HBM, coalesced residual-owner output '
                          'and layers within the active window')
     if ((nohbm_qa_multicast and no_hbm is None)
@@ -788,6 +906,12 @@ def run(reference, case, output, capture_card0=False, ssm_vector=None, combine_t
                  sram_Bps_per_core=CARD_SRAM_RATE // CORE_COUNT, sram_Bps_per_card=CARD_SRAM_RATE,
                  h2d_Bps_per_card=H2D, ssd_model=ssd_model, hbm_pipeline_first_access=False,
                  attention_selected_kv_cache=False, moe_router_bank_tail=False)
+        if port_gbps is not None:
+            from fixed_ep64.network import set_ep64_fabric
+            set_ep64_fabric(h,port_gbps)
+        if die_io_full_mesh:
+            from fixed_ep64.network import enable_die_io
+            enable_die_io(h)
         if nohbm_expert_inbox:
             h['nohbm_expert_inbox'] = True
         if nohbm_shared_input:
@@ -840,6 +964,8 @@ def run(reference, case, output, capture_card0=False, ssm_vector=None, combine_t
             h['nohbm_l2_restore_layer'] = nohbm_l2_restore_layer
         if nohbm_expert_activation_multicast:
             h['nohbm_expert_activation_multicast'] = True
+        if target_expert_a_prefetch:
+            h['target_expert_a_prefetch'] = True
         if nohbm_expert_a_prefetch:
             h['nohbm_expert_a_prefetch'] = True
         if nohbm_archive_inactive_kv:
@@ -862,6 +988,8 @@ def run(reference, case, output, capture_card0=False, ssm_vector=None, combine_t
             h['nohbm_expanded_kv_wave_ids'] = sorted(nohbm_expanded_kv_wave_ids)
         if nohbm_compact_expanded_kv:
             h['nohbm_compact_expanded_kv'] = True
+        if pin_kv_layout:
+            h['pin_kv_layout'] = True
         if nohbm_kv_reuse_engram_sram:
             h['nohbm_kv_reuse_engram_sram'] = True
         if nohbm_early_selected_kv:
@@ -886,6 +1014,10 @@ def run(reference, case, output, capture_card0=False, ssm_vector=None, combine_t
             h['nohbm_direct_attention_reductions'] = True
         if nohbm_coalesced_output:
             h['nohbm_coalesced_output'] = True
+        if draft_weight_prefetch:
+            h['draft_weight_prefetch'] = True
+        if die_projection_layers:
+            h['die_projection_layers'] = sorted(set(die_projection_layers))
         if nohbm_wo_b_l2_die_k:
             h['nohbm_wo_b_l2_die_k'] = True
         if nohbm_die_output_reduce:
@@ -935,6 +1067,8 @@ def run(reference, case, output, capture_card0=False, ssm_vector=None, combine_t
         (output/'vector_probe.json').write_bytes(probe_bytes)
     if ssm_native_e8m0 is not None:
         (output/'native_e8m0_probe.json').write_bytes(native_bytes)
+    if deepinfer_expert_fp8 is not None:
+        (output/'fp4_fp8_probe.json').write_bytes(fp8_probe_bytes)
     if expert_mx_profile is not None:
         (output/'expert_mx_profile.json').write_bytes(mx_bytes)
     source_sha256={str(p.relative_to(ROOT)):hashlib.sha256(p.read_bytes()).hexdigest()
@@ -946,9 +1080,66 @@ def run(reference, case, output, capture_card0=False, ssm_vector=None, combine_t
         workload = AttentionMoEOverlapWorkload
     if no_hbm is not None:
         workload = NoHBMWorkload
-        if full_step:
+        if full_step or full_placement:
             h['nohbm_full_step'] = True
-    w = workload(h,model,4096,capture_card0,'gap_backfill','expert_streaming')
+        if stream_expert_inputs:
+            h['stream_expert_inputs'] = True
+            if expert_unpack_rows:
+                h['expert_unpack_rows'] = expert_unpack_rows
+        if kv_handoff:
+            h['kv_handoff'] = kv_handoff
+        if weight_chunk_bytes:
+            h['weight_chunk_bytes'] = weight_chunk_bytes
+        if prefetch_weights:
+            h['prefetch_weights'] = True
+            if prefetch_late_weights:
+                h['prefetch_late_weights'] = True
+            if independent_weight_packets:
+                h['independent_weight_packets'] = True
+        if layer_weight_reuse:
+            h['layer_weight_reuse'] = True
+        if reuse_index_groups:
+            h['reuse_index_groups'] = True
+        if short_index_merge:
+            h['short_index_merge'] = True
+        if early_up_reuse:
+            h['early_up_reuse'] = True
+        if overlap_queries:
+            h['overlap_queries'] = overlap_queries
+        if candidate_banks:
+            h['candidate_banks'] = True
+            if candidate_replicas:
+                h['candidate_replicas'] = True
+            if candidate_prefetch:
+                h['candidate_prefetch'] = True
+        if refresh_kv_pipeline:
+            h['refresh_kv_pipeline'] = True
+        if request_rings:
+            h['request_rings'] = True
+        if reuse_ring_late:
+            h['reuse_ring_late'] = True
+        if draft_ring_late:
+            h['draft_ring_late'] = True
+        if later_kv_fanout:
+            h['later_kv_fanout'] = True
+        if draft_panels:
+            h['draft_panels'] = True
+        if draft_ring:
+            h['draft_ring'] = True
+        if ring_multicast:
+            h['ring_multicast'] = True
+        if early_qb:
+            h['early_qb'] = True
+    if pe_model:
+        from fixed_ep64.pe4 import configure
+        configure(h,pe_model)
+    if no_hbm is not None:
+        h['_driver_route_range'] = (range(probe_window[0]+3,probe_window[1]+4) if probe_window else range(0) if probe_attention else range(3) if probe_draft else
+                                    range(23,28) if probe_candidates else range(43) if full_step else range(3,3+num_layers))
+    try:
+        w = workload(h,model,4096,capture_card0,'gap_backfill','expert_streaming')
+    finally:
+        h.pop('_driver_route_range',None)
     if no_hbm is not None:
         h.update(hbm_Bps_per_card=0, hbm_first_ticks=0, hbm_connection_model='absent')
         if nohbm_engram_row_trace is not None:
@@ -959,6 +1150,28 @@ def run(reference, case, output, capture_card0=False, ssm_vector=None, combine_t
     if index_prefix_before_returns:
         w.index_prefix_prefetch_last_layer = 39 if full_step else num_layers-1
     s = w.s
+    if s.native is not None:
+        source_sha256['comparison/_native.pyx'] = hashlib.sha256((ROOT/'comparison/_native.pyx').read_bytes()).hexdigest()
+    if probe_attention:
+        from tools.probe_attention import profile
+        source_sha256['tools/probe_attention.py'] = hashlib.sha256((ROOT/'tools/probe_attention.py').read_bytes()).hexdigest()
+        return profile(w, output, source_sha256)
+    # All timing decisions read live reservation lanes. Load-balanced ports
+    # also read byte counters mid-run and therefore need eager publication.
+    if s.native is not None and not h.get('moe_balance_server_ports'):
+        s.native.defer_counters = True
+    if probe_window:
+        from tools.probe_attention import profile_window
+        source_sha256['tools/probe_attention.py'] = hashlib.sha256((ROOT/'tools/probe_attention.py').read_bytes()).hexdigest()
+        return profile_window(w, output, source_sha256, started, *probe_window)
+    if probe_candidates:
+        from tools.probe_attention import profile_candidates
+        source_sha256['tools/probe_attention.py'] = hashlib.sha256((ROOT/'tools/probe_attention.py').read_bytes()).hexdigest()
+        return profile_candidates(w, output, source_sha256, started)
+    if probe_draft:
+        from tools.probe_attention import profile_draft
+        source_sha256['tools/probe_attention.py'] = hashlib.sha256((ROOT/'tools/probe_attention.py').read_bytes()).hexdigest()
+        return profile_draft(w, output, source_sha256, started)
     if full_step:
         return run_full_step(w, h, raw, output, capture_card0, source_sha256, started)
     w.route_cursor = 3
@@ -970,6 +1183,8 @@ def run(reference, case, output, capture_card0=False, ssm_vector=None, combine_t
         capture = Card0Capture(output/'front5_resource_capture')
         s.sink = capture.record
         s.capture_filter = capture.accepts
+        if s.native is not None and not tail_capture_cards:
+            s.compact_sink = capture.write_row
         if tail_capture_cards:
             tail_capture = Card0Capture(output/'front5_tail_capture',tail_capture_cards)
 
@@ -985,6 +1200,7 @@ def run(reference, case, output, capture_card0=False, ssm_vector=None, combine_t
     for layer in range(num_layers):
         if capture_card0:
             capture.start_layer(layer)
+            s.capture_cards = (0,tail_capture_cards[layer]) if tail_capture is not None else (0,)
         if tail_capture is not None:
             tail_capture.start_layer(layer)
         s.advance_frontier(w.decode_layer_frontier(deps,layer))
@@ -1011,6 +1227,8 @@ def run(reference, case, output, capture_card0=False, ssm_vector=None, combine_t
         layers.append(dict(layer=layer,end_tick=max(d.end for d in deps),events=s.count,routed_rows=locality,
                            panel=dict(w.panel_stats)))
         print(json.dumps({'case':case,**layers[-1],'end_ms':layers[-1]['end_tick']/66e6}),flush=True)
+    if s.native is not None:
+        s.native.publish()
     assert max(s.free.values())<=layers[-1]['end_tick']
     if capture_card0:
         capture.close()
@@ -1100,6 +1318,9 @@ def run_full_step(w, hardware, reference, output, capture_card0, source_sha256, 
     capture = Card0Capture(output/'front5_resource_capture') if capture_card0 else None
     if capture is not None:
         scheduler.capture_filter = capture.accepts
+        scheduler.capture_cards = (0,)
+        if scheduler.native is not None:
+            scheduler.compact_sink = capture.write_row
     bounds = []
 
     def before(layer, earliest):
@@ -1118,6 +1339,11 @@ def run_full_step(w, hardware, reference, output, capture_card0, source_sha256, 
         print(json.dumps({**record, 'end_ms':end/66e6}), flush=True)
 
     result = w.run(before_layer=before, after_layer=after)
+    if hardware.get('prefetch_weights') or hardware.get('draft_weight_prefetch'):
+        if any(block['pending'] for block in w.layer_weights.blocks.values()):
+            raise RuntimeError('full step ended with unconsumed weights')
+    if scheduler.native is not None:
+        scheduler.native.publish()
     expected = [40,41,42,*range(40),43]
     if [entry['layer'] for entry in bounds] != expected or not result['all_services_drained']:
         raise RuntimeError('full decode step did not complete and drain all stages')
@@ -1168,11 +1394,21 @@ class Card0Capture:
         self.cards = cards
         self.output.mkdir()
         self.paths,self.ops = {},{}
+        import os
+        if os.environ.get('WSE_NATIVE_SCHEDULER')=='1':
+            from comparison._native import encode_trace
+            self.encode_row = encode_trace
+        else:
+            encode = json.JSONEncoder(separators=(',',':')).encode
+            self.encode_row = lambda row: (encode(row)+'\n').encode('ascii')
+        self.pending = bytearray()
         self.counts,self.minima,self.maxima = [],[],[]
         self.stream = None
 
     def close(self):
         if self.stream is not None:
+            self.stream.write(self.pending)
+            self.pending.clear()
             self.stream.close()
             self.stream = None
 
@@ -1181,7 +1417,7 @@ class Card0Capture:
         assert layer==len(self.counts)
         self.card = self.cards[layer] if self.cards else 0
         self.card_path = f'System/Cards/Card {self.card}/'
-        self.stream = gzip.open(self.output/f'layer_{layer}.jsonl.gz','wt',compresslevel=1)
+        self.stream = gzip.open(self.output/f'layer_{layer}.jsonl.gz','wb',compresslevel=1)
         self.counts.append(0)
         self.minima.append(None)
         self.maxima.append(0)
@@ -1199,28 +1435,33 @@ class Card0Capture:
         path = e['resource']
         if not self.accepts(path,{},e):
             return
-        start,end,ready = e['start_tick'],e['end_tick'],e['ready_tick']
+        self.write_row(path,e['op_name'],e['start_tick'],e['end_tick'],e['ready_tick'],
+                       e['event_id'],e['bytes'],e['FLOPs'],e['dependency_ids'],
+                       e.get('vec_worker_ticks',()),e.get('selected_kv_engram_alias'))
+
+    def write_row(self,path,name,start,end,ready,event_id,nbytes,flops,ids,workers,alias):
+        # Single-card native capture has already selected this resource.
+        # Do not materialize the full event dictionary just to drop metadata.
         assert 0<=ready<=start<end
-        name = e['op_name']
-        if e.get('selected_kv_engram_alias'):
+        if alias:
             name += '.engram_alias'
         op = self.ops.setdefault(name,len(self.ops))
-        def write(resource,stop,event_id,nbytes,flops):
-            track = self.paths.setdefault(resource,len(self.paths))
-            row = (track,start,stop,ready,op,event_id,nbytes,flops,e['dependency_ids'])
-            self.stream.write(json.dumps(row,separators=(',',':'))+'\n')
-            self.counts[-1] += 1
-        write(path,end,e['event_id'],e['bytes'],e['FLOPs'])
-        workers = e.get('vec_worker_ticks',())
+        track = self.paths.setdefault(path,len(self.paths))
+        self.pending.extend(self.encode_row((track,start,end,ready,op,event_id,nbytes,flops,ids)))
+        self.counts[-1] += 1
         if workers:
             assert max(workers)==end-start and path.endswith('/Vec')
             core = path.removesuffix('/Vec')
             for pe,duration in enumerate(workers):
                 if duration:
-                    # Model sub-intervals share the parent's input dependencies.
-                    # Their IDs occupy a separate range from scheduler events.
-                    write(f'{core}/PE {pe}/Vec', start+duration,
-                          -1-e['event_id']*4-pe,0,0)
+                    worker = f'{core}/PE {pe}/Vec'
+                    index = self.paths.setdefault(worker,len(self.paths))
+                    self.pending.extend(self.encode_row(
+                        (index,start,start+duration,ready,op,-1-event_id*4-pe,0,0,ids)))
+                    self.counts[-1] += 1
+        if len(self.pending)>=65536:
+            self.stream.write(self.pending)
+            self.pending.clear()
         self.minima[-1] = start if self.minima[-1] is None else min(start,self.minima[-1])
         self.maxima[-1] = max(end,self.maxima[-1])
 
@@ -1238,6 +1479,52 @@ if __name__=='__main__':
     parser.add_argument('--reference',type=Path,required=True)
     parser.add_argument('--case',choices=('baseline','acc','matmul'),required=True)
     parser.add_argument('--output',type=Path,required=True)
+    parser.add_argument('--probe-attention',action='store_true',
+                        help='Card 0 attention and shared expert diagnostic with drained layer boundaries')
+    parser.add_argument('--layer-weight-reuse',action='store_true')
+    parser.add_argument('--reuse-index-groups',action='store_true')
+    parser.add_argument('--short-index-merge',action='store_true')
+    parser.add_argument('--early-up-reuse',action='store_true')
+    parser.add_argument('--overlap-queries',action='store_true')
+    parser.add_argument('--candidate-banks',action='store_true')
+    parser.add_argument('--candidate-replicas',action='store_true')
+    parser.add_argument('--candidate-prefetch',action='store_true')
+    parser.add_argument('--pe-model',choices=('split','ssm'))
+    parser.add_argument('--port-gbps', type=int, choices=(56,112), help='No-HBM mesh, NIC and shared port rate in GB/s/direction')
+    parser.add_argument('--die-io-full-mesh',action='store_true',
+                        help='Connect every core directly to a die I/O unit and all four units pairwise')
+    parser.add_argument('--refresh-kv-pipeline',action='store_true')
+    parser.add_argument('--request-rings',action='store_true')
+    parser.add_argument('--reuse-ring-late',action='store_true')
+    parser.add_argument('--draft-ring-late',action='store_true')
+    parser.add_argument('--later-kv-fanout',action='store_true')
+    parser.add_argument('--draft-panels',action='store_true')
+    parser.add_argument('--draft-ring',action='store_true')
+    parser.add_argument('--probe-window',type=int,nargs=2,metavar=('START','LAST'),
+                        help='Run a continuous inclusive 64-card window starting at 2, 8 or 20')
+    parser.add_argument('--weight-chunk-bytes',type=int,choices=(32768,65536,131072,262144,524288,2097152))
+    parser.add_argument('--expert-unpack-rows',type=int,choices=(4,8,16),
+                        help='Split conversion of the next expert input into independent rows after one multicast')
+    parser.add_argument('--stream-expert-inputs',action='store_true',
+                        help='Stage the next routed input after SwiGLU, overlapping the current down projection')
+    parser.add_argument('--kv-handoff',choices=('packed','history','both'),
+                        help='Release packed selections, sliding history or both after the last attention reader')
+    parser.add_argument('--draft-weight-prefetch',action='store_true',
+                        help='prefetch the next draft layer after scheduling draft MoE')
+    parser.add_argument('--die-projection-layers',type=int,nargs='+',default=(),
+                        help='use four balanced K2048 output projections in these layers')
+    parser.add_argument('--prefetch-weights',action='store_true')
+    parser.add_argument('--prefetch-late-weights',action='store_true',
+                        help='stage next-layer weights for target layers 20-39')
+    parser.add_argument('--independent-weight-packets',action='store_true',
+                        help='in layers 20-39, wait only for the packet destination core to drain')
+    parser.add_argument('--pin-kv-layout',action='store_true')
+    parser.add_argument('--probe-candidates',action='store_true')
+    parser.add_argument('--probe-draft',action='store_true')
+    parser.add_argument('--ring-multicast',action='store_true')
+    parser.add_argument('--early-qb',action='store_true')
+    parser.add_argument('--full-placement',action='store_true',
+                        help='Include the draft inbox capacity when testing just the target prefix')
     parser.add_argument('--capture-card0',action='store_true')
     parser.add_argument('--tail-capture-cards',type=int,nargs='+',default=(),
                         help='Also capture one selected card per layer for tail analysis')
@@ -1248,6 +1535,8 @@ if __name__=='__main__':
     parser.add_argument('--dispatch-source-ready',action='store_true')
     parser.add_argument('--mhc-split-k',action='store_true')
     parser.add_argument('--expert-decoded-panels',action='store_true')
+    parser.add_argument('--deepinfer-expert-fp8',type=Path,
+                        help='FP4 to FP8 Vec probe for FP8 routed gate/up/down with FP32 sums')
     parser.add_argument('--expert-up-panel-cache',action='store_true')
     parser.add_argument('--expert-prefetch-panel-weights',action='store_true',
                         help='Prepare resident B panels while loading each expert activation wave')
@@ -1353,9 +1642,9 @@ if __name__=='__main__':
     parser.add_argument('--expert-pair-wait-us',type=int,default=0,
                         help='Bounded wait for pairs of full later M32 tiles to share a weight stream')
     parser.add_argument('--expert-bf16-m16-tail',action='store_true',
-                        help='Use a short BF16 gate/up tail with explicit FP32 partial sums')
+                        help='Use a short gate/up tail with explicit FP32 partial sums')
     parser.add_argument('--nohbm-expert-down-m16-tail',action='store_true',
-                        help='Use a short BF16 routed down projection with explicit FP32 partial sums')
+                        help='Use a short routed down projection with explicit FP32 partial sums')
     parser.add_argument('--moe-server-fabric-multicast',action='store_true',
                         help='Sensitivity: replicate duplicate dispatch rows at the destination switch port')
     parser.add_argument('--moe-coalesce-ready-returns',action='store_true',
@@ -1488,8 +1777,11 @@ if __name__=='__main__':
                         help='Score sliding-window and resident selected KV separately in L2')
     parser.add_argument('--nohbm-l2-early-current-kv',action='store_true',
                         help='Stage and expand L2 current sliding-window KV before the index branch')
-    parser.add_argument('--nohbm-expert-a-prefetch',action='store_true',
-                        help='Double-buffer BF16 activation panels for single-tile routed expert GEMMs')
+    prefetch_scope = parser.add_mutually_exclusive_group()
+    prefetch_scope.add_argument('--target-expert-a-prefetch',action='store_true',
+                        help='Read ahead single-tile activations only in the 40 target layers')
+    prefetch_scope.add_argument('--nohbm-expert-a-prefetch',action='store_true',
+                        help='Double-buffer activation panels for single-tile routed expert GEMMs')
     parser.add_argument('--nohbm-weight-staging-bytes',type=int,
                         help='Per-core reserved bytes for any relocated dense weight shard')
     parser.add_argument('--nohbm-return-inbox', action='store_true',
@@ -1557,6 +1849,12 @@ if __name__=='__main__':
     parser.add_argument('--ssm-vector',type=Path,help='SSM Vector scale probe summary (Matmul case)')
     parser.add_argument('--ssm-native-e8m0',type=Path,help='SSM packed E8M0 conversion and broadcast-multiply probe')
     args=parser.parse_args()
+    if args.no_hbm:
+        import gc
+        import os
+        if os.getenv('WSE_NATIVE_SCHEDULER') == '1':
+            # Bound automatic rescans of long-lived route plans to the CLI run.
+            gc.set_threshold(50000,50,100)
     run(args.reference,args.case,args.output,args.capture_card0,args.ssm_vector,
         args.combine_tile_rows,args.layers,args.return_ready_order,args.index_prefix_merge,
         args.direct_combine_receive,args.dispatch_source_ready,args.mhc_split_k,args.expert_decoded_panels,
@@ -1617,4 +1915,9 @@ if __name__=='__main__':
         args.nohbm_prefetch_shared_combine,args.nohbm_per_core_weight_staging,args.nohbm_kv_reuse_engram_sram,
         args.nohbm_l2_split_qk,args.nohbm_l2_early_current_kv,args.nohbm_l2_gather_rows,args.nohbm_die_expand_swa,
         args.nohbm_index_topk_per_die,args.nohbm_l2_restore_chunk_rows,args.nohbm_l2_restore_after_engram_waves,
-        args.nohbm_l2_restore_pages_per_io,args.tail_capture_cards,args.nohbm_l2_restore_defer_replicas)
+        args.nohbm_l2_restore_pages_per_io,args.tail_capture_cards,args.nohbm_l2_restore_defer_replicas,
+        args.probe_attention,args.layer_weight_reuse,args.early_qb,args.full_placement,args.reuse_index_groups,args.ring_multicast,args.short_index_merge,
+        args.draft_panels,args.draft_ring,args.probe_draft,args.candidate_banks,args.later_kv_fanout,args.early_up_reuse,
+        args.candidate_replicas,args.candidate_prefetch,args.overlap_queries,args.probe_candidates,args.pin_kv_layout,args.prefetch_weights,args.probe_window,args.weight_chunk_bytes,args.kv_handoff,args.stream_expert_inputs,args.expert_unpack_rows,
+        args.prefetch_late_weights,args.independent_weight_packets,args.die_projection_layers,args.draft_weight_prefetch,args.target_expert_a_prefetch,
+        args.refresh_kv_pipeline,args.request_rings,args.reuse_ring_late,args.draft_ring_late,args.die_io_full_mesh,args.deepinfer_expert_fp8,args.port_gbps,args.pe_model)

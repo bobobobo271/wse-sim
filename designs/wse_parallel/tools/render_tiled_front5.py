@@ -43,7 +43,7 @@ def show_unobserved_pes(page):
     return;
   }''',
         "    ' B　'+flops.toLocaleString()+' FLOPs　依赖 '": (
-            "    ' B　'+flops.toLocaleString()+(/\\.(fp4_unpack_scale|kv_unpack_scale)$/.test(meta.ops[op])\n"
+            "    ' B　'+flops.toLocaleString()+(/\\.(fp4_unpack_scale|fp4_to_fp8|swiglu_mxfp8_pack|kv_unpack_scale)$/.test(meta.ops[op])\n"
             "      ? ' 估算 Vec 操作　依赖 ' : ' FLOPs　依赖 ')"
         ),
     }
@@ -51,6 +51,50 @@ def show_unobserved_pes(page):
         if page.count(marker) != 1:
             raise ValueError(f'Unsupported hardware viewer template near {marker!r}')
         page = page.replace(marker, replacement)
+    return page
+
+
+def expert_view(page):
+    """Locate a real captured FP8 operation on its hardware lane in the active layer."""
+    page = page.replace('· 无 HBM ·','· 路由专家 FP8 · 无 HBM ·')
+    page = page.replace('<span id="window"', '''<label>专家操作 <select id="expert-op">
+  <option value="expert.gate.panel_accumulate">Gate 矩阵乘</option>
+  <option value="expert.up.panel_accumulate">Up 矩阵乘</option>
+  <option value="expert.down.panel_accumulate">Down 矩阵乘</option>
+  <option value="expert.gate.fp4_to_fp8">权重 FP4 → FP8</option>
+  <option value="expert.swiglu_mxfp8_pack">SwiGLU 后量化</option>
+  </select></label><button id="expert-jump" disabled>定位首个事件</button>
+  <span id="window"''')
+    page = page.replace('<p id="scope"></p>', '''<p id="scope"></p>
+<p>路由专家的矩阵单元（Cube）使用 FP8 × FP8 输入、FP32 累加。向量单元（Vec）展开 FP4 权重，并在门控激活后重新量化。每 32 个数共享一个缩放因子。</p>''')
+    page = page.replace('  roots = [];', "  $('expert-jump').disabled = true;\n  roots = [];")
+    page = page.replace('    roots = makeTree(events);', r"""
+    roots = makeTree(events);
+    const first = new Map();
+    const targets = new Set(Array.from($('expert-op').options, opt => opt.value));
+    for (const e of events) {
+      const op = meta.ops[e[4]];
+      if (e[5] < 0 || !targets.has(op)) continue;
+      if (!first.has(op) || e[1] < first.get(op)[1]) first.set(op,e);
+    }
+    $('expert-jump').disabled = false;
+    $('expert-jump').onclick = () => {
+      const event = first.get($('expert-op').value);
+      if (!event) { $('detail').textContent = '本层未采集到所选事件。'; return; }
+      const [path,start,end,ready,op,id] = event;
+      const parts = meta.paths[path].split('/').slice(2);
+      for (let i=1;i<parts.length;i++) expanded.add(parts.slice(0,i).join('/'));
+      selected = event;
+      setRows();
+      const row = rows.findIndex(({n}) => n.path===parts.join('/'));
+      scroll.scrollTop = Math.max(0,row-3)*rowHeight;
+      const margin = Math.max(33000,(end-start)*3);
+      range(start-margin,2*margin+end-start);
+      $('detail').textContent = meta.paths[path]+' · '+meta.ops[op]+' · 事件 #'+id+
+        '\n开始 '+format(start)+' ms　完成 '+format(end)+' ms　服务 '+format(end-start)+
+        ' ms　排队 '+format(start-ready)+' ms';
+    };
+""")
     return page
 
 
@@ -76,6 +120,16 @@ def render(run, templates, *, hide_pe=False):
     heading = '完整一步 __STEP_MS__ ms' if full_step else 'Matmul 分块 · 前五层 __STEP_MS__ ms'
     if no_hbm:
         heading = '无 HBM · 整步 __STEP_MS__ ms' if full_step else '无 HBM · 前五层 __STEP_MS__ ms'
+    direct = summary['hardware'].get('interdie_topology')=='direct_full_mesh'
+    if direct:
+        heading = '四芯粒全互联 · '+heading
+    fp8 = summary['hardware'].get('routed_expert_fp8')
+    pe_model=summary['hardware'].get('pe_model')
+    if pe_model:
+        hide_pe=False
+        heading = ('四 PE 原峰值 · ' if pe_model=='split' else '四 PE 调整峰值 · ')+heading
+    if fp8:
+        heading = '路由专家 FP8 · '+heading
     zero = '以完整 Decode 步的开始为零点' if full_step else '以主干第 0 层运行开始为零点'
     phase = runpy.run_path(str(templates/'render_front5_timeline.py'))['PAGE']
     phase = (phase.replace('完整一步 __STEP_MS__ ms',heading)
@@ -154,12 +208,43 @@ const scroll = $('scroll')''')
             .replace('../../layer0_trace/layer0_card0.pftrace','front5_resource_capture/manifest.json')
             .replace('· 硬件泳道','· Matmul 分块硬件泳道')
             .replace('__META__',json.dumps(meta,ensure_ascii=False).replace('<','\\u003c')))
+    if direct:
+        hw = hw.replace('· 无 HBM ·','· 四芯粒全互联 · 无 HBM ·')
+        hw = hw.replace('<p id="scope"></p>', '''<p id="scope"></p>
+<p>展开 Card 0 → Interdie 查看跨芯粒传输。Die 0 to Die 3 表示两端进出口之间的单向链路。
+Die 0 IO R0 TX 表示芯粒 0 的核 0 发往本地进出口的通道，RX 为接收方向。核编号按芯粒从 0 开始。</p>''')
     if not hide_pe and not pe_tracks:
         hw = show_unobserved_pes(hw)
     if pe_tracks:
         notice = ('<p>PE（核内处理单元）轨展示按 SuperScalarModel 校准后，仿真分给各 PE 的转换工作。'
                   '整核 Vec 轨包含这些区间和仍按整核建模的其他操作。单条 PE 轨的空白只表示此处没有已拆分的转换事件。'
                   '统计整核忙时请使用 Vec 轨。</p>')
+        if pe_model:
+            title = '原整核峰值' if pe_model=='split' else 'SuperScalarModel 峰值与专家矩阵周期'
+            notice = (f'<p>每核四个处理单元（PE），采用{title}。展开 Core → PE 可查看矩阵和向量执行，CellReg 记录寄存器读写。'
+                      'FrontEnd 负责发射，TLSU.Load 和 TLSU.Store 记录共享加载与存储端口的发射，实际搬运计入 SRAM。'
+                      '向量复合算子按主要执行单元归类，发射与寄存器访问各按一个周期估算。</p>')
+            hw=hw.replace("const types = ['Cube','Vec',",
+                """Object.assign(colors, {'Vec.FMA':'#00775f','Vec.INT':'#7057ba','Vec.LNEXP':'#be4c58',
+                    'CellReg':'#668192','TLSU.Load':'#bb7834','TLSU.Store':'#a16376','FrontEnd':'#465471'});
+const types = ['Cube','Vec.FMA','Vec.INT','Vec.LNEXP','CellReg','FrontEnd','TLSU.Load','TLSU.Store',""")
+            hw=hw.replace('· Matmul 分块硬件泳道', f'· 四 PE · {title} · 硬件泳道')
+            # Decode in chunks to avoid retaining a second copy of millions of JSON rows.
+            start=hw.index('    const raw = await new Response(deflated)')
+            end=hw.index('    if (events.length',start)
+            hw=hw[:start]+"""    const reader = deflated.pipeThrough(new TextDecoderStream()).getReader();
+    const events = [];
+    let rest = '';
+    while (true) {
+      const {value,done} = await reader.read();
+      if (ticket !== requested) { await reader.cancel(); return; }
+      if (done) break;
+      const lines = (rest+value).split('\\n');
+      rest = lines.pop();
+      for (const line of lines) if(line) events.push(JSON.parse(line));
+    }
+    if (rest) events.push(JSON.parse(rest));
+""" + hw[end:]
         if not hide_pe:
             hw = (hw.replace('<div class="legend" id="legend"></div>',
                              '<div class="legend" id="legend"></div>'+notice)
@@ -169,8 +254,10 @@ const scroll = $('scroll')''')
         hw = (hw.replace('· Matmul 分块硬件泳道','· SSM Vector 校准硬件泳道')
               .replace("    ' B　'+flops.toLocaleString()+' FLOPs　依赖 '+(deps.length?",
                        "    ' B　'+flops.toLocaleString()+"
-                       "(/\\.(fp4_unpack_scale|kv_unpack_scale)$/.test(meta.ops[op]) ? ' 估算 Vec 操作　' : ' FLOPs　')+"
+                       "(/\\.(fp4_unpack_scale|fp4_to_fp8|swiglu_mxfp8_pack|kv_unpack_scale)$/.test(meta.ops[op]) ? ' 估算 Vec 操作　' : ' FLOPs　')+"
                        "'依赖 '+(deps.length?"))
+    if fp8:
+        hw = expert_view(hw)
     (run/'resource_timeline.html').write_text(hw.replace('__BLOBS__','\n'.join(data)))
     print(f'{run}: {len(events)} phases, {sum(meta["layer_events"]):,} resource events')
 

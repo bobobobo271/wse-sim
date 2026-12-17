@@ -417,6 +417,13 @@ class AttentionMoEOverlapWorkload(PeerReturnWorkload):
             acquire = [(s.join('engram.prefetch_staging_acquire',
                                [self.wave_bank_release[card],*self.expert_banks.get((card,group),())]),group)
                        for group in range(len(GROUPS))]
+        if self.h.get('nohbm_kv_reuse_engram_sram'):
+            readers = self.selected_kv_cache.release_to_engram(card,self.iteration,layer)
+            if readers:
+                # Input writes (including input slot 1) can precede their GEMM
+                # lease. Fence the sources, not just the projection kernels.
+                stored = tuple(s.join('engram.previous_selection_consumed',[wave,*readers])
+                               for wave in stored)
         ordered = sorted(acquire,key=lambda item: (item[0].end,item[1]))
         if 'wave_layout' in layout:
             waves = self.project_engram_waves(card,q,key,stored,ordered,layout)
@@ -541,8 +548,11 @@ class AttentionMoEOverlapWorkload(PeerReturnWorkload):
                     **projection_metadata))
             complete = s.join('engram.residuals_visible',updated)
             self.decode_owner_waves[card] = ((self.iteration,layer-1),complete,tuple(updated))
-            if layer==1 and self.h.get('nohbm_kv_reuse_engram_sram'):
+            if layer in (1,14) and self.h.get('nohbm_kv_reuse_engram_sram'):
                 self.selected_kv_cache.engram_release[card] = complete
+                if self.h.get('reuse_index_groups'):
+                    stats = self.selected_kv_cache.stats
+                    stats['engram_alias_gate_releases'] = stats.get('engram_alias_gate_releases',0)+1
             if not separate:
                 self.engram_bank_holds[card,layer] = complete
             return complete

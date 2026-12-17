@@ -44,5 +44,16 @@ def resources(s):
             for local in range(34):
                 core=d*34+local;k=die+f'/Core {core}'
                 s.resource(k,die,'core',card_id=c,die_id=d,core_id=core)
-                for unit in ('Cube','Vec','MEM','SRAM'):
+                if s.hw.get('pe_model'):
+                    from fixed_ep64.pe4 import SHARED, PRIVATE
+                    for pe in range(4):
+                        base_pe = k+f'/PE {pe}'
+                        s.resource(base_pe,k,'pe',card_id=c,die_id=d,core_id=core,pe_id=pe)
+                        for unit in PRIVATE:
+                            s.resource(base_pe+'/'+unit,base_pe,unit.lower(),card_id=c,die_id=d,
+                                       core_id=core,pe_id=pe,unit_id=unit)
+                    units=SHARED+('SRAM',)
+                else:
+                    units=('Cube','Vec','MEM','SRAM')
+                for unit in units:
                     s.resource(k+'/'+unit,k,unit.lower(),card_id=c,die_id=d,core_id=core,unit_id=unit)

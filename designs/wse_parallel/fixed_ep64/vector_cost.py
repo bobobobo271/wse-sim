@@ -39,6 +39,9 @@ def worker_ticks(hz, pes, tile_elements, fp4_cycles, fp8_cycles, cast_cycles,
 
 def vector_workers(hardware, recipe, first, second=0):
     """Convert a PE work assignment to the scheduler's physical time ticks."""
+    if recipe=='cast' and hardware.get('ssm_vector_templates'):
+        from .ssm_ops import cast_workers
+        return cast_workers(first)
     cfg = hardware["ssm_vector"]
     return worker_ticks(hardware["core_hz"], cfg["pes"], cfg["tile_elements"],
                         cfg["fp4_cycles"], cfg["fp8_cycles"], cfg["cast_cycles"],

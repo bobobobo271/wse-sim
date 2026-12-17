@@ -1,0 +1,15 @@
+--- a/TimingSim/group/tlsu/L2/l2_inst_buffer.cpp
++++ b/TimingSim/group/tlsu/L2/l2_inst_buffer.cpp
+@@ -111,6 +111,12 @@
+                 const bool legal = CubeCellPayloadIndex(layout, dtype,
+                     entry.validRow, entry.validCol, row, col, index);
+                 ASSERT(legal);
++                // Probe only: the test image already contains native N8 FP4
++                // bytes. A byte permutation cannot transpose two nibbles.
++                if (layout == superScalar::TileLayout::CUBE_N8 && bits == 4) {
++                    entry.denseToTileByte[row * entry.trRowPitchBytes + byte] = row * entry.trRowPitchBytes + byte;
++                    continue;
++                }
+                 const uint64_t offset = index * bits / 8 + (bits >= 8 ? byte % (bits / 8) : 0);
+                 ASSERT(offset < bytes && !used[offset]);
+                 used[offset] = true;

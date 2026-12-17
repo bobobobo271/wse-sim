@@ -56,7 +56,9 @@ class HBMDirectMixin:
             if hbm:
                 raise AssertionError('direct HBM workload requires explicit SRAM endpoints: '+name)
             return legacy_memory(card,nbytes,deps,name,hbm=False,core=core,**meta)
-        self.s.memory=checked_memory
+        # The scheduler already rejects HBM in no-HBM mode.
+        if self.s.native is None:
+            self.s.memory=checked_memory
 
     def run(self, **layer_hooks):
         result = super().run(**layer_hooks)
@@ -122,6 +124,12 @@ class HBMDirectMixin:
                 raise ValueError('packed expert input exceeds reserved staging')
             if retain_mxfp8:
                 meta['packed_a_buffer_offset'] = packed_base+region['offset']
+            keep_fp8 = self.h.get('routed_expert_fp8')
+            if keep_fp8:
+                # The ordinary gate scratch is reclaimed after gate. Hold A
+                # through up in the input bank. Early banks have dedicated A.
+                src = 'packed_input_offset' if self.s.context.get('expert_early_tile') else 'bf16_input_offset'
+                meta['packed_a_buffer_offset'] = meta[src]
             if input_ranges is None:
                 received = [self.s.direct_read(card,[(c,packed) for c in cores],deps,
                                               'expert.mxfp8_input',physical_slot=slot,**meta)]
@@ -139,6 +147,10 @@ class HBMDirectMixin:
                     output_row += count
                 if output_row != rows:
                     raise AssertionError('expert input gather does not match its tile row count')
+            if keep_fp8:
+                visible = self.s.join('expert.mxfp8_tile_visible',received)
+                return self._pad_mxfp8(card,cores,rows,5120,visible,meta['expert_buffer_bank'],
+                    dict.fromkeys(cores,meta['packed_a_buffer_offset']),'expert')
             if retain_mxfp8 and rows < 32:
                 tail = (32-rows)*MXFP8_HIDDEN_ROW
                 if self.h.get('no_hbm'):
@@ -147,6 +159,22 @@ class HBMDirectMixin:
                                                40+self._memory_ticks(tail),nbytes=tail,**meta) for core in cores]
             if retain_mxfp8 and self.h.get('expert_mx_ops')=='gate-up':
                 return self.s.join('expert.mxfp8_tile_visible',received)
+            chunk = meta.get('unpack_rows',0)
+            if chunk and chunk < rows:
+                # One inbox multicast, then independent row ranges on each
+                # core. Every range keeps its original scale group boundaries.
+                chunks = []
+                for start in range(0,rows,chunk):
+                    count = min(rows-start,chunk)
+                    elems = count*5120
+                    info = dict(meta,input_rows=count,input_row_offset=meta['input_row_offset']+start,
+                                packed_input_offset=meta['packed_input_offset']+start*MXFP8_HIDDEN_ROW,
+                                bf16_input_offset=meta['bf16_input_offset']+start*BF16_HIDDEN_ROW)
+                    chunks.append(self.stage(card,'expert.mxfp8_unpack',received,0,0,cores=cores,
+                        per_core=[(3*elems,count*MXFP8_HIDDEN_ROW)]*len(cores),
+                        outputs=[count*BF16_HIDDEN_ROW]*len(cores),
+                        kv_formats=[(0,elems)]*len(cores),converted_dtype='bf16',**info))
+                return self.s.join('expert.input_ranges_visible',chunks)
             elements = rows*5120
             return self.stage(card,'expert.mxfp8_unpack',received,0,0,cores=cores,
                               per_core=[(3*elements,packed)]*len(cores),
@@ -154,6 +182,21 @@ class HBMDirectMixin:
                               kv_formats=[(0,elements)]*len(cores),converted_dtype='bf16',**meta)
         if input_ranges is not None:
             raise ValueError('expert input gather requires routed MXFP8 dispatch')
+        if self.h.get('routed_expert_fp8') and not shared:
+            assert self.s.context['layer_id']>=40
+            cores = GROUPS[slot]
+            raw = rows*BF16_HIDDEN_ROW
+            token = self.s.direct_read(card,[(c,raw) for c in cores],deps,'expert.input',
+                physical_slot=slot,placement='full_per_core_copy',
+                destination_offset_bytes=meta['bf16_input_offset'],**meta)
+            ops = self.h['routed_expert_fp8']['quant_ops_per_element']
+            visible = self.stage(card,'expert.draft_mxfp8_pack',[token],0,0,cores=cores,
+                per_core=[(rows*5120*ops,raw)]*len(cores),outputs=[rows*MXFP8_HIDDEN_ROW]*len(cores),
+                staging_input_offset_bytes=meta['bf16_input_offset'],
+                staging_output_offset_bytes=meta['packed_input_offset'],
+                storage_dtype='e4m3+e8m0',scale_block_elements=32,**meta)
+            return self._pad_mxfp8(card,cores,rows,5120,visible,meta['expert_buffer_bank'],
+                dict.fromkeys(cores,meta['packed_input_offset']),'expert')
         return self.s.direct_read(card,[(c,rows*5120*2) for c in GROUPS[slot]],deps,
                                   'shared.input' if shared else 'expert.input',physical_slot=slot,
                                   placement='full_per_core_copy',**meta)

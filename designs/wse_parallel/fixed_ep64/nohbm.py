@@ -1,9 +1,11 @@
 """SRAM backing and per-card SSD I/O for the fixed EP64 B64 front-five model."""
 from collections import Counter, defaultdict
+from functools import lru_cache
 
-from comparison.scheduler import split
+from comparison.scheduler import Done, TreeMessages, split
 from comparison.topology import router
 
+from .attention_dataflow import candidate_layout
 from .attention_moe_overlap import AttentionMoEOverlapWorkload
 from .attention_reductions import die_output_reduce_layout
 from .hbm_workload import BF16_HIDDEN_ROW, MXFP8_HIDDEN_ROW
@@ -38,6 +40,59 @@ L2_PACKED_ROW_BYTES = 288
 L2_RESTORE_CHUNK_ROWS = 4096
 
 
+def candidate_replica_layout():
+    """Four 17-byte shards per die, each with 32 FP4 values and one scale."""
+    rows = 126976+64*(4096+8)
+    key_bytes = rows*17
+    # Two independent M32 requests for the 32 scanners on this die.
+    request_bytes = 32*32*16*4
+    stride = align(key_bytes)+2*request_bytes
+    assert stride*len(BANKS)+256*2048*4 <= 256*136*512*8
+    return dict(rows=rows,shard_bytes=17,key_bytes=key_bytes,request_bytes=request_bytes,
+                request_base=align(key_bytes),bank_bytes=stride,
+                banks_by_die=[BANKS[d:d+4] for d in range(0,16,4)])
+
+
+def append_candidate_keys(w,card,first,deps):
+    """Update all replicas from the two 64-column index-key projection shards."""
+    layout = w.memory['candidate_replicas']
+    assert first%32==0 and 0<=first<256
+    addresses = [126976+(q//4)*4104+4096+q%4 for q in range(first,first+32)]
+    assert max(addresses)<layout['rows']
+    # Each source owns two different 17-byte fragments. Multicast each
+    # separately to all four dies, charging both reads at the producer.
+    commits = []
+    for side in (0,1):
+        moves = [(GROUPS[0][j],die[2*j+side],32*17)
+                 for die in layout['banks_by_die'] for j in (0,1)]
+        commits.append(w.direct_hbm.copy(card,moves,deps,'index.replica_append',
+            'candidate_append',multicast=True,copy_local=True,fragment=side,
+            replica_row_offsets=[r*17 for r in addresses],query_first=first))
+    return w.s.join('index.replica_visible',commits)
+
+
+def gather_candidate_keys(w,card,first,ids,offset):
+    """Route real request volumes before issuing die-local SRAM reads."""
+    layout = w.memory['candidate_replicas']
+    bank = w.s.context['attention_buffer_bank']
+    offset_ids = layout['request_base']+bank*layout['request_bytes']
+    assert offset_ids+layout['request_bytes']<=layout['bank_bytes']
+    requests = []
+    fetches = []
+    for d,banks in enumerate(layout['banks_by_die']):
+        workers = MAIN[d*32:(d+1)*32]
+        requests.extend((c,b,32*16*4) for c in workers for b in banks)
+        fetches.extend((b,c,32*128*17) for b in banks for c in workers)
+    ready = w.direct_hbm.copy(card,requests,[ids],'index.replica_lookup_ids',
+        'candidate_requests',multicast=True,copy_local=True,request_offset_bytes=offset_ids)
+    # Include reading the staged position list, once per serving bank.
+    offsets = [w.s.memory(card,layout['request_bytes'],[ready],'index.replica_request_read',
+                          hbm=False,core=c,request_offset_bytes=offset_ids) for c in BANKS]
+    return w.direct_hbm.copy(card,fetches,offsets,'index.replica_key_gather',
+        'candidate_key_shards',copy_local=True,staging_offset_bytes=offset,
+        column_fragment_bytes=17,source_layer=20,query_first=first)
+
+
 def plan_dense_staging(tensors, per_core, capacity):
     """Find each compute core's staging limit before placing remote copies."""
     shards = defaultdict(list)
@@ -67,6 +122,40 @@ def plan_dense_staging(tensors, per_core, capacity):
                 break
             stage = needed
     return limits
+
+
+def layer_scratch(tensors, per_core, capacity, limits):
+    """Size one contiguous block per core for the largest displaced layer.
+
+    Each pass uses exactly the order and page alignment of the placement
+    loop. Increasing scratch can displace more tensors. Never shrink a bound
+    during the search. The ordinary single-shard limit remains in force.
+    """
+    by_core = defaultdict(list)
+    for name,spec in tensors:
+        for shard in spec['shards']:
+            if shard['bytes']:
+                by_core[shard['core']].append((name.split('.')[0],align(shard['bytes'])))
+    sizes = {}
+    for core, limit in limits.items():
+        start = align(per_core[core]['total'])
+        size = align(limit)
+        while True:
+            if start+size > capacity:
+                raise ValueError(f'layer scratch exceeds SRAM on Core {core}')
+            pos = start+size
+            displaced = Counter()
+            for layer,nbytes in by_core[core]:
+                if pos+nbytes <= capacity:
+                    pos += nbytes
+                else:
+                    displaced[layer] += nbytes
+            needed = max(displaced.values(),default=0)
+            if needed <= size:
+                break
+            size = needed
+        sizes[core] = size
+    return sizes
 
 
 def ticks(nbytes, rate):
@@ -137,6 +226,11 @@ def engram_partition(offsets, hot_rows):
     return cold, moves
 
 
+@lru_cache(maxsize=64)
+def _card_routers(card):
+    return tuple(router(card,core) for core in range(136))
+
+
 class SramBacking:
     """Bulk access to striped on-card storage, through real SRAM and NoC ports."""
 
@@ -151,6 +245,9 @@ class SramBacking:
         self.stats = Counter()
         self.allocations = {}
         self.request_log = []
+        self.projection_routes = {}
+        self.copy_plans = {}
+        self.wide_copy_plans = {}
         self.expert_inboxes = {}
         self.expert_inbox_written = Counter()
         self.shared_inputs = {}
@@ -273,9 +370,9 @@ class SramBacking:
         assert (byte_offset + byte_count)//banks <= min(size for _, size in self.shared_inputs.values())
         return {core: base + byte_offset//banks for core, (base, _) in self.shared_inputs.items()}
 
-    def copy(self, card, moves, deps, name, region, *, multicast=False, store=False, copy_local=False,
-             split_multicast=False, **meta):
-        s = self.s
+    @staticmethod
+    def _copy_routes(card,moves,multicast,store,copy_local,*,freeze=False):
+        nodes = _card_routers(card)
         sends, receives = Counter(), Counter()
         messages = []
         for source, target, size in moves:
@@ -287,15 +384,68 @@ class SramBacking:
                 sends[source] += size
             if source != target:
                 receives[target] += size
-                messages.append((router(card, source), router(card, target), size))
+                messages.append((nodes[source],nodes[target],size))
             elif copy_local:
                 receives[target] += size
+        if freeze:
+            messages = TreeMessages(messages)
+        return sends,receives,messages,sum(sends.values()),sum(receives.values())
+
+    def copy(self, card, moves, deps, name, region, *, multicast=False, store=False, copy_local=False,
+             split_multicast=False, **meta):
+        s = self.s
+        if s.native is not None and isinstance(moves,(list,tuple)) and len(moves)==1:
+            # A single packet needs no endpoint reduction. A local store has
+            # no source read, and a local read normally has no writeback.
+            src,dst,size = moves[0]
+            local = src==dst
+            sends = {} if store and local else {src:size}
+            write_bytes = size if not local else size*(store+copy_local)
+            receives = {dst:write_bytes} if not local or store or copy_local else {}
+            read_bytes = size if sends else 0
+            if local:
+                messages = ()
+            else:
+                nodes = _card_routers(card)
+                messages = ((nodes[src],nodes[dst],size),)
+        elif s.native is not None and region == 'output_projection_input' and isinstance(moves,tuple):
+            # The immutable projection matrix is shared by all waves. Keep a
+            # strong reference alongside the identity key for the whole entry.
+            key = (card,id(moves),multicast,store,copy_local)
+            cached = self.projection_routes.get(key)
+            if cached is None:
+                if len(self.projection_routes) >= 256:
+                    self.projection_routes.clear()
+                cached = moves,self._copy_routes(card,moves,multicast,store,copy_local,freeze=True)
+                self.projection_routes[key] = cached
+            sends,receives,messages,read_bytes,write_bytes = cached[1]
+        elif s.native is not None and isinstance(moves,(list,tuple)) and 16<=len(moves)<=1536:
+            # Reuse immutable endpoint maps for a bounded set of repeated
+            # in-card copies. Readiness and ranges are still checked below.
+            key = (card,tuple(map(tuple,moves)),multicast,store,copy_local)
+            plans,limit = (self.copy_plans,2048) if len(moves)<=512 else (self.wide_copy_plans,128)
+            plan = plans.get(key)
+            if plan is None:
+                if len(plans) >= limit:
+                    plans.clear()
+                plan = self._copy_routes(card,moves,multicast,store,copy_local,freeze=True)
+                plans[key] = plan
+            sends,receives,messages,read_bytes,write_bytes = plan
+        else:
+            sends,receives,messages,read_bytes,write_bytes = self._copy_routes(card,moves,multicast,store,copy_local)
         if not sends and not receives:
             return s.join(name + '.empty', deps)
-        self.stats[region + '_read_bytes'] += sum(sends.values())
-        self.stats[region + '_destination_write_bytes'] += sum(receives.values())
-        if region in self.allocations and sum(sends.values()) > sum(self.allocations[region].values()):
+        self.stats[region + '_read_bytes'] += read_bytes
+        self.stats[region + '_destination_write_bytes'] += write_bytes
+        if region in self.allocations and read_bytes > sum(self.allocations[region].values()):
             raise ValueError(f'{name} exceeds the reserved {region} region')
+        if (s.native is not None and not s.tracing_card(card) and not split_multicast
+                and messages and not ('not_before' in meta or 'calendar' in meta or 'flops' in meta)):
+            # No per-shard consumers here. The tree waits for the last read
+            # and the final join waits for the last write, retaining all IDs.
+            ready = s.native.sram_group(s,card,sends,deps,False)
+            routed = s.tree(messages,[ready],name+'.noc',broadcast=multicast,distinct_sources=multicast)
+            return s.native.sram_group(s,card,receives,[routed],True)
         reads = [s.memory(card, size, deps, name + '.sram_read', hbm=False, core=core,
                           sram_region=region, **meta) for core, size in sends.items()]
         if not receives:
@@ -361,6 +511,96 @@ class SramBacking:
         return arrived
 
 
+class LayerWeights:
+    """Reuse exact SRAM copies across all M32 waves. A new layer must first
+    drain every reader on each participating destination core. Shards of
+    different matrices within a layer occupy disjoint aligned intervals.
+    """
+    def __init__(self,scheduler,backing,bases,sizes):
+        self.s,self.backing = scheduler,backing
+        self.bases,self.sizes = bases,sizes
+        self.blocks = {}
+
+    def acquire(self,card,key,shards,name,*,prefetch=False):
+        tag = self.s.context['iteration_id'],key.split('.')[0]
+        stats = self.backing.stats
+        waits, hits, moves, offsets, sources = [], [], [], {}, {}
+        for shard in shards:
+            core,n = shard['core'],shard['bytes']
+            block = self.blocks.get((card,core))
+            if block is None or block['tag'] != tag:
+                if block and block['pending']:
+                    raise ValueError('unconsumed prefetched weights')
+                previous = block['release'] if block else None
+                block = dict(tag=tag,prior=previous,release=previous,used=0,entries={},pending=set())
+                self.blocks[card,core] = block
+            identity = (key,shard['storage_core'],shard['offset'],n)
+            if identity in block['entries']:
+                hits.append(block['entries'][identity])
+                if prefetch:
+                    raise ValueError('duplicate weight prefetch')
+                if identity in block['pending']:
+                    block['pending'].remove(identity)
+                    stats['dense_weights_prefetch_used_bytes'] += n
+                else:
+                    stats['dense_weights_reused_bytes'] += n
+                continue
+            if core in offsets or block['used']+align(n)>self.sizes[core]:
+                raise ValueError(f'{key} exceeds layer weight reservation on Core {core}')
+            offsets[core] = self.bases[core]+block['used']
+            sources[core] = shard['offset']
+            block['used'] += align(n)
+            if block['prior'] is not None:
+                waits.append(block['prior'])
+            moves.append((shard['storage_core'],core,n))
+        if moves:
+            # Immutable input may be prefetched from the current frontier.
+            # The compute operation still waits for its activation producers.
+            frontier = Done(-1,self.s.context.get('reservation_frontier_tick',0))
+            waits.append(frontier)
+            per_core = {}
+            if prefetch and self.s.hw.get('independent_weight_packets') and 20<=int(tag[1])<40:
+                # Different cores own disjoint staging blocks. Retain the
+                # previous layer's last reader and the live scheduler floor.
+                for dst in offsets:
+                    prior = self.blocks[card,dst]['prior']
+                    per_core[dst] = [prior,frontier] if prior is not None else [frontier]
+            chunk = self.s.hw.get('weight_chunk_bytes',0)
+            if chunk:
+                # Keep placement, byte counts and bank lifetimes fixed. Each
+                # independent packet reserves only its own directed links.
+                pieces = []
+                for start in range(0,max(n for _,_,n in moves),chunk):
+                    for src,dst,n in moves:
+                        if n>start:
+                            pieces.append(self.backing.copy(card,[(src,dst,min(n-start,chunk))],per_core.get(dst,waits),
+                                name+'.resident_weight','dense_weights',tensor_id=key,
+                                destination_offsets={dst:offsets[dst]+start},
+                                source_offsets_by_destination={dst:sources[dst]+start}))
+                loaded = self.s.join('weights.all_packets_visible',pieces)
+            else:
+                loaded = self.backing.copy(card,moves,waits,name+'.resident_weight',
+                                           'dense_weights',tensor_id=key,destination_offsets=offsets,
+                                           source_offsets_by_destination=sources)
+            for shard in shards:
+                core = shard['core']
+                if core in offsets:
+                    identity = (key,shard['storage_core'],shard['offset'],shard['bytes'])
+                    self.blocks[card,core]['entries'][identity] = loaded
+                    if prefetch:
+                        self.blocks[card,core]['pending'].add(identity)
+                        stats['dense_weights_prefetch_bytes'] += shard['bytes']
+            hits.append(loaded)
+        return hits[0] if len(hits)==1 else self.s.join(name+'.layer_weights',hits)
+
+    def release(self,card,shards,done):
+        for shard in shards:
+            block = self.blocks[card,shard['core']]
+            last = block['release']
+            if last is None or last.end<done.end:
+                block['release'] = done
+
+
 class NoHBMWorkload(AttentionMoEOverlapWorkload):
     """Keep the fixed deployment and replace only the backing storage path."""
 
@@ -375,11 +615,20 @@ class NoHBMWorkload(AttentionMoEOverlapWorkload):
         self.engram_hot_waves = []
         self.kv_stats = Counter()
         self.selected_kv_waves = {}
+        self.packed_versions = {}
+        self.packed_readers = {}
         self.l2_replica_visible = {}
         self.l2_prefix_restored = {}
         self.l2_prefix_pending = {}
         self.shared_combine_release = {}
+        if h.get('candidate_banks'):
+            assert m['candidate_topk_blocks']==2048 and m['candidate_block_size']==8
+            assert m['candidate_source_layer']==20
+            self.memory['candidate_layout'] = candidate_layout(
+                self.attention_layout,self.decode_wave_layout['combine_offset'],self.return_sram_layout['base'])
         self._place_storage()
+        self.weight_last_layer = 39
+        self.weight_plans = {}
 
     def _place_storage(self):
         memory, backing = self.memory, self.direct_hbm
@@ -417,8 +666,21 @@ class NoHBMWorkload(AttentionMoEOverlapWorkload):
             duplicate = (L2_SHARED_ROWS+self.b*L2_PRIVATE_STRIDE)*L2_PACKED_ROW_BYTES
             history_bytes -= duplicate
             memory['l2_omitted_master_body_bytes'] = duplicate
-        region_specs = (
-            ('workspace', memory['hb_workspace_spool'] - engram_stage, BANKS),
+        # Direct hierarchical merge does not consume the original full
+        # candidate spool. Keep the L20 IDs in its own persistent subregion.
+        ids = self.b*4*2048*4 if self.h.get('candidate_banks') else 0
+        workspace = memory['hb_workspace_spool'] - engram_stage - ids
+        if self.h.get('candidate_replicas'):
+            layout = candidate_replica_layout()
+            layout['bases'] = {c:reserve(c,'candidate_replica',layout['bank_bytes'],'sram_backing')
+                               for c in BANKS}
+            memory['candidate_replicas'] = layout
+            workspace -= layout['bank_bytes']*len(BANKS)
+            backing.allocations['candidate_key_shards'] = dict.fromkeys(BANKS,layout['key_bytes'])
+            backing.allocations['candidate_requests'] = dict.fromkeys(BANKS,layout['request_bytes'])
+        assert workspace >= 0
+        region_specs = ((('candidate_ids', ids, BANKS),) if ids else ()) + (
+            ('workspace', workspace, BANKS),
             ('engram_staging', engram_stage, AUX),
             ('swa', swa_bytes, BANKS),
             # The base allocation already counts the immutable prefix key copy.
@@ -486,6 +748,13 @@ class NoHBMWorkload(AttentionMoEOverlapWorkload):
             self.packed_selection_slots = {wave:slot for slot,wave in enumerate(packed_waves)}
             assert len(packed_waves) == waves-compact_waves
             size = wave_bytes * len(packed_waves)
+            if self.h.get('pin_kv_layout'):
+                # Preserve the placement of the other tensors while converting
+                # one packed wave into an alias of projection scratch.
+                assert self.h.get('nohbm_kv_reuse_engram_sram')
+                for banks in GROUPS[1::2]:
+                    for core in banks:
+                        reserve(core, 'retired_packed_slot',wave_bytes,'reserved')
             self.selected_kv_banks = tuple(GROUPS[2*die+1] for die in range(4))
             self.selected_kv_offsets = {
                 core: reserve(core, 'die_selected_kv', size, 'sram_backing')
@@ -559,10 +828,17 @@ class NoHBMWorkload(AttentionMoEOverlapWorkload):
         tensors = sorted(self.weights.items(), key=priority)
         if per_core_stage:
             weight_stage_limits = plan_dense_staging(tensors,cores,cap)
+            scratch = (layer_scratch(tensors,cores,cap,weight_stage_limits)
+                       if self.h.get('layer_weight_reuse') else {})
             for core, size in weight_stage_limits.items():
                 if size > weight_stage:
                     raise ValueError(f'Core {core} needs {size} B of weight staging, exceeds {weight_stage}')
                 weight_stage_bases[core] = reserve(core,'relocated_weight_input',size,'reserved')
+                if scratch and scratch[core]>align(size):
+                    reserve(core,'layer_weight_extension',scratch[core]-align(size),'reserved')
+            if scratch:
+                memory['layer_weight_bytes_by_core'] = scratch
+                self.layer_weights = LayerWeights(self.s,backing,weight_stage_bases,scratch)
 
         for name, spec in tensors:
             for shard in spec['shards']:
@@ -673,6 +949,38 @@ class NoHBMWorkload(AttentionMoEOverlapWorkload):
         stats['mxfp8_bank_unpack_rows'] = stats.get('mxfp8_bank_unpack_rows',0)+rows
         return committed
 
+    def prefetch_weights(self, layer):
+        # Immutable remote shards may occupy gaps after this core's final
+        # reader. Demand traffic from the previous layer is already booked.
+        target = layer+1
+        early = 5<=target<=9
+        late = 20<=target<=39 and self.h.get('prefetch_late_weights')
+        draft = target in (41,42) and self.h.get('draft_weight_prefetch')
+        if not (draft or ((early or late) and target<=self.weight_last_layer)):
+            return
+        if target not in self.weight_plans:
+            rows = []
+            for key,spec in self.weights.items():
+                if not key.startswith(f'{target}.'):
+                    continue
+                shards = [x for x in spec['shards'] if not x['resident'] and x['bytes']]
+                if shards:
+                    rows.append((key,shards))
+            def priority(item):
+                key = item[0].split('.')[1]
+                return (key.startswith('shared'), key.startswith('wo_'),key.startswith('router'),
+                        key not in ('mhc_attn','q_a','kv'))
+            self.weight_plans[target] = sorted(rows,key=priority)
+        for card in range(self.h['cards']):
+            for key,shards in self.weight_plans[target]:
+                self.layer_weights.acquire(card,key,shards,'next_layer',prefetch=True)
+
+    def moe(self, inputs, q, draft):
+        result = super().moe(inputs,q,draft)
+        if (self.h.get('prefetch_weights') and not draft) or (draft and self.h.get('draft_weight_prefetch')):
+            self.prefetch_weights(self.s.context['layer_id'])
+        return result
+
     def prepare_moe_inputs(self, inputs, q, draft, layer):
         routes, shared, spools = super().prepare_moe_inputs(inputs,q,draft,layer)
         if not draft and self.h.get('nohbm_prefetch_shared_combine'):
@@ -706,6 +1014,15 @@ class NoHBMWorkload(AttentionMoEOverlapWorkload):
         remote = [shard for shard in spec['shards'] if not shard['resident']] if spec else []
         if not remote:
             return super().gemm(card, name, key, m, deps, **kwargs)
+        if self.h.get('layer_weight_reuse'):
+            loaded = self.layer_weights.acquire(card,key,remote,name)
+            self.weights[key] = dict(spec,shards=[dict(x,resident=True) for x in spec['shards']])
+            try:
+                done = super().gemm(card,name,key,m,[*deps,loaded],**kwargs)
+            finally:
+                self.weights[key] = spec
+            self.layer_weights.release(card,remote,done)
+            return done
         cores = [x['core'] for x in remote]
         limits = self.memory.get('relocated_weight_stage_bytes_by_core')
         if limits is None:
@@ -729,6 +1046,16 @@ class NoHBMWorkload(AttentionMoEOverlapWorkload):
         return done
 
     def hbm_store(self, card, nbytes, deps, name, sources, **meta):
+        layer = self.s.context.get('layer_id',-1)
+        if name=='attention.swa_append' and self.h.get('ring_multicast') and 5<=layer<40:
+            assert nbytes==32*SWA_ROW_BYTES and sum(size for _,size in sources)==nbytes
+            assert all(size%8==0 for _, size in sources)
+            first = meta['query_tile']*8
+            offsets = self.ring_offsets(layer,first)
+            moves = [(source,BANKS[request%len(BANKS)],size//8)
+                     for request in range(first,first+8) for source,size in sources]
+            return self.direct_hbm.copy(card,moves,deps,name,'swa',store=True,
+                     request_first=first,ring_row_first=128,ring_relative_offsets=offsets,**meta)
         l2_append = (name=='kv.packed_append' and meta['source_layer']==2
                      and self.h.get('nohbm_replicate_l2_kv'))
         if l2_append and self.h.get('nohbm_l2_body_replicas_only'):
@@ -739,6 +1066,11 @@ class NoHBMWorkload(AttentionMoEOverlapWorkload):
             self.append_l2_replicas(card,rows,deps,meta['query_tile']*8)
             return keys
         stored = super().hbm_store(card,nbytes,deps,name,sources,**meta)
+        if name=='kv.packed_append' and layer==20 and self.h.get('candidate_replicas'):
+            assert nbytes==32*356 and sources==self.packed_kv_sources(32)
+            first = meta['query_tile']*32
+            replicas = append_candidate_keys(self,card,first,deps)
+            stored = self.s.join('kv.all_index_copies_visible',[stored,replicas])
         if l2_append:
             self.append_l2_replicas(card,nbytes//356,deps,meta['query_tile']*8)
         return stored
@@ -912,6 +1244,23 @@ class NoHBMWorkload(AttentionMoEOverlapWorkload):
         return {core:base+slot*layout['bytes_per_wave_per_core']
                 for core,base in self.selected_kv_offsets.items()}
 
+    def _fill_query_pair(self,card,moves,deps,name,version,meta,offsets=None):
+        # Two disjoint packed rows of 512 tokens per lane. The consumer
+        # may unpack the first while the second is still in flight.
+        size = SELECTED_ROWS*L2_PACKED_ROW_BYTES
+        assert moves and all(n==2*size for _,_,n in moves)
+        half = [(src,dst,size) for src,dst,_ in moves]
+        pair = []
+        for query in range(2):
+            info = dict(meta,selected_query_slot=query)
+            if 'staging_offset_bytes' in info:
+                info['staging_offset_bytes'] += query*size
+            if offsets is not None:
+                info['selected_offsets'] = {core:start+query*size for core,start in offsets.items()}
+            pair.append(self.direct_hbm.copy(card,half,deps,name,'kv_history',
+                        multicast=True,copy_local=True,**version,**info))
+        return tuple(pair)
+
     def selected_delivery(self, card, parts, first, layer, deps, **meta):
         rows = sum(p['rows'] for p in parts) * SELECTED_ROWS
         kv_source = max(source for source in self.m['kv_source_layers'] if source<=layer)
@@ -921,7 +1270,10 @@ class NoHBMWorkload(AttentionMoEOverlapWorkload):
         version = dict(kv_source_layer=kv_source,index_source_layer=index_source,query_first=first)
         sizes = {p['lane']: p['rows']*SELECTED_ROWS*288 for p in parts}
         kv_banks = self.direct_hbm.kv_banks
-        if not self.h.get('nohbm_die_selected_kv') or layer>=8:
+        extended = self.h.get('reuse_index_groups')
+        fill = layer == index_source
+        tag = self.iteration,kv_source,index_source
+        if not self.h.get('nohbm_die_selected_kv') or (layer>=8 and not extended):
             self.kv_stats['history_sram_selected_rows'] += rows
             moves = [(kv_banks[lane], group[lane], size)
                      for group in GROUPS for lane, size in sizes.items()]
@@ -937,9 +1289,10 @@ class NoHBMWorkload(AttentionMoEOverlapWorkload):
         if wave not in self.packed_selection_slots:
             # L3 and L4 acquire the completed BF16 entries through the cache
             # version and last-reader dependencies in optimized_workload.
-            assert layer == 2
+            if not fill:
+                raise ValueError('expanded selection missing for a reuse layer')
             self.kv_stats['history_sram_selected_rows'] += rows
-            if self.h.get('nohbm_replicate_l2_kv'):
+            if layer==2 and self.h.get('nohbm_replicate_l2_kv'):
                 if self.h.get('nohbm_l2_share_expansion'):
                     banks = GROUPS
                 else:
@@ -950,21 +1303,35 @@ class NoHBMWorkload(AttentionMoEOverlapWorkload):
                     card,sizes,offsets,[*deps,self.l2_replica_visible[card]],version,meta,retain=False)
             moves = [(kv_banks[lane], group[lane], size)
                      for group in GROUPS for lane, size in sizes.items()]
+            if layer>=8 and self.h.get('refresh_kv_pipeline'):
+                pair = self._fill_query_pair(card,moves,deps,'attention.packed_kv_fill_expanded',version,meta)
+                return (pair,)*len(GROUPS)
             delivered = self.direct_hbm.copy(
                 card, moves, deps, 'attention.packed_kv_fill_expanded', 'kv_history',
                 multicast=True, copy_local=True, **version, **meta)
             return (delivered,) * len(GROUPS)
         offsets = self.packed_selection_offsets(first)
         key = self.iteration, card, first
-        if layer == 2:
+        if extended:
+            if fill:
+                previous = self.packed_readers.get((card,first))
+                if previous is not None:
+                    deps = [*deps,previous]
+                self.packed_versions[card,first] = tag
+                self.selected_kv_waves.pop(key,None)
+            elif self.packed_versions.get((card,first)) != tag:
+                raise ValueError('stale packed selection for this index group')
+        if fill:
             self.kv_stats['history_sram_selected_rows'] += rows
-            if self.h.get('nohbm_replicate_l2_kv'):
+            if layer==2 and self.h.get('nohbm_replicate_l2_kv'):
                 assert key not in self.selected_kv_waves
                 return self.gather_l2_replicas(
                     card,sizes,offsets,[*deps,self.l2_replica_visible[card]],version,meta)
             moves = [(kv_banks[lane], banks[lane], size)
                      for banks in self.selected_kv_banks for lane, size in sizes.items()]
-            fanout = self.h.get('nohbm_kv_fill_fanout')
+            # L20 took longer with multicast in the isolated full-width scan.
+            fanout = (self.h.get('nohbm_kv_fill_fanout') or
+                      self.h.get('later_kv_fanout') and layer>=8 and layer!=20)
             if fanout:
                 # The same source block can fill the retained copy and the
                 # live attention banks in one multicast. When both ranges
@@ -972,14 +1339,21 @@ class NoHBMWorkload(AttentionMoEOverlapWorkload):
                 # destination writes on that core's SRAM port.
                 moves.extend((kv_banks[lane], group[lane], size)
                              for group in GROUPS for lane, size in sizes.items())
-            ready = self.direct_hbm.copy(
-                card, moves, deps, 'attention.packed_kv_fill_die', 'kv_history',
-                multicast=True, copy_local=True, selected_offsets=offsets, **version,
-                **(meta if fanout else {}))
+            split = layer>=8 and self.h.get('refresh_kv_pipeline')
+            if split:
+                pair = self._fill_query_pair(card,moves,deps,'attention.packed_kv_fill_die',
+                                             version,meta if fanout else {},offsets)
+                # Retain a full version only after both destinations commit.
+                ready = self.s.join('attention.packed_kv_pair_ready',pair)
+            else:
+                ready = self.direct_hbm.copy(
+                    card, moves, deps, 'attention.packed_kv_fill_die', 'kv_history',
+                    multicast=True, copy_local=True, selected_offsets=offsets, **version,
+                    **(meta if fanout else {}))
             assert key not in self.selected_kv_waves
             self.selected_kv_waves[key] = sizes, ready
             if fanout:
-                return (ready,) * len(GROUPS)
+                return (pair if split else ready,) * len(GROUPS)
         else:
             self.kv_stats['die_cached_selected_rows'] += rows
         cached_sizes, ready = self.selected_kv_waves[key]
@@ -987,7 +1361,7 @@ class NoHBMWorkload(AttentionMoEOverlapWorkload):
         use_retained = layer in (3,4) and self.h.get('nohbm_read_retained_kv_in_place')
         local = self.s.join('attention.packed_kv_retained_visible',[ready,*deps]) if use_retained else None
         waits = [ready,*deps]
-        if layer in (3,4) and self.h.get('nohbm_reused_kv_query_pipeline'):
+        if (layer in (3,4) or (extended and not fill)) and self.h.get('nohbm_reused_kv_query_pipeline'):
             query_bytes = SELECTED_ROWS*L2_PACKED_ROW_BYTES
             assert all(size%query_bytes==0 for size in sizes.values())
             transfers = []
@@ -1017,6 +1391,87 @@ class NoHBMWorkload(AttentionMoEOverlapWorkload):
                 **version, **meta)
             delivered.extend((visible, local if local is not None else visible))
         return tuple(delivered)
+
+    def ring_offsets(self,layer,first_request,requests=8):
+        assert 5<=layer<43 and self.b==64 and 1<=requests<=len(BANKS)
+        assert 0<=first_request<=self.b-requests
+        offsets = {}
+        for request in range(first_request,first_request+requests):
+            bank = BANKS[request%len(BANKS)]
+            index = (layer*self.b+request)//len(BANKS)
+            offsets[bank] = index*SWA_RING_ROWS*SWA_ROW_BYTES
+            assert offsets[bank]+SWA_RING_ROWS*SWA_ROW_BYTES <= self.direct_hbm.allocations['swa'][bank]
+        return offsets
+
+    def draft_history(self,card,first,layer,layout,acquired,packed_base):
+        """Read a whole 128-row ring once for each distinct draft request.
+
+        A lane may straddle two requests. Give each one a separate slot.
+        The query mask, not the DMA, selects its causal span in that slot.
+        """
+        assert 40<=layer<43 and first%3==0
+        starts = {request for origins in layout.values() for request,_,_ in origins}
+        assert starts==set(range(first//3,first//3+len(starts)))
+        addresses = self.ring_offsets(layer,first//3,len(starts))
+        moves, offsets = [], {}
+        size = 128*SWA_ROW_BYTES
+        for lane,origins in layout.items():
+            assert 1<=len(origins)<=2
+            for index,(request,start,rows) in enumerate(origins):
+                assert start+rows==128 and 0<=start<3
+                src = BANKS[request%len(BANKS)]
+                for group in GROUPS:
+                    dst = group[lane]
+                    moves.append((src,dst,size))
+                    offsets.setdefault(dst,[]).append((request,packed_base+index*size))
+        visible = self.direct_hbm.copy(card,moves,[acquired],'attention.draft_history','swa',
+            multicast=True,copy_local=True,query_first=first,ring_relative_offsets=addresses,
+            history_write_offsets=offsets)
+        self.kv_stats['draft_history_rows'] += len(starts)*128
+        self.kv_stats['draft_delivered_rows'] += len(moves)*128
+        return (visible,)*len(GROUPS)
+
+    def append_draft_ring(self,card,first,layer,rows,deps):
+        assert 40<=layer<43 and first%3==rows%3==0 and 0<rows<=30
+        count = rows//3
+        offsets = self.ring_offsets(layer,first//3,count)
+        moves = [(src,bank,size) for bank in offsets for src,size in self.swa_sources(3)]
+        assert sum(size for _,_,size in moves)==rows*SWA_ROW_BYTES
+        self.kv_stats['draft_append_rows'] += rows
+        return self.direct_hbm.copy(card,moves,deps,'attention.swa_append','swa',store=True,
+                 request_first=first//3,ring_row_first=128,ring_relative_offsets=offsets)
+
+    def multicast_ring(self,card,first,layer,reuse_layout,acquired,packed_base):
+        """One master ring per request, striped over the original 16 banks.
+
+        Each verification pair has a common suffix and the left lane needs
+        two additional leading rows. A unique bank owns each request here.
+        """
+        assert first%32==0 and self.b==64 and 5<=layer<40
+        common,leading = [],[]
+        addresses = self.ring_offsets(layer,first//4)
+        writes = {}
+        for i in range(8):
+            request = first//4+i
+            lane = 2*i
+            assert reuse_layout[lane]==((request,0,128),)
+            assert reuse_layout[lane+1]==((request,2,126),)
+            source = BANKS[request%len(BANKS)]
+            for group in GROUPS:
+                for side in (0,1):
+                    core = group[lane+side]
+                    common.append((source,core,126*SWA_ROW_BYTES))
+                    writes[core] = packed_base+(0 if side else 2*SWA_ROW_BYTES)
+                leading.append((source,group[lane],2*SWA_ROW_BYTES))
+        def send(moves,part,start,offsets):
+            return self.direct_hbm.copy(card,moves,[acquired],'attention.swa_master_'+part,'swa',
+                multicast=True,copy_local=True,query_first=first,ring_relative_offsets=addresses,
+                split_multicast=(self.h.get('request_rings') and layer>=9
+                                 and layer not in self.m['index_source_layers']),
+                row_start=start,history_write_offsets=offsets)
+        a = send(common,'common',2,writes)
+        b = send(leading,'leading',0,{dst:packed_base for _,dst,_ in leading})
+        return (self.s.join('attention.swa_master_visible',[a,b]),)*len(GROUPS)
 
     def die_swa_history(self, card, first, layer, reuse_layout, acquired, **meta):
         # In an M32 verification wave, two adjacent lanes share a request

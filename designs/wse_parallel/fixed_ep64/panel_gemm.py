@@ -74,11 +74,23 @@ class PanelGemmMixin:
         mode = self.h.get('expert_matmul','panel')
         if mode not in ('legacy','acc','panel'):
             raise ValueError('expert_matmul must be legacy, acc or panel')
+        if self.routed_fp8 and (mode!='panel' or self.h.get('expert_mx_profile')):
+            raise ValueError('expanded FP8 panels require the analytical panel path')
         self.reuse_expert_weights = mode=='panel'
         self.panel_stats = dict(m_tiles=0,pairs=0,packed_weight_bytes_saved=0,
                                 unpack_work_saved=0,partial_write_avoided_bytes=0)
         self.panel_b_leases = {}
+        self.panel_plans = {}
         self.panel_cache_layout = None
+        self.draft_panel_layout = None
+        if self.h.get('draft_panels'):
+            # Draft stays on the original N64 shards. It uses these banks
+            # before the first target return and never retains draft outputs
+            # in the target return tail.
+            if (self.h.get('warmup_iterations',1) or self.h.get('expert_mx_profile')
+                    or mode!='panel' or not self.h.get('expert_decoded_panels')):
+                raise ValueError('draft panels require a cold analytical panel run with decoded panels')
+            self.draft_panel_layout = decoded_panel_layout(self.pipeline_layout)
         self.early_panel_layout = None
         self.early_index_panel_layout = None
         self.up_panel_cache = {}
@@ -129,6 +141,11 @@ class PanelGemmMixin:
 
     def run(self, **layer_hooks):
         result = super().run(**layer_hooks)
+        if self.draft_panel_layout is not None:
+            result['draft_decoded_panel_layout'] = self.draft_panel_layout
+        if self.routed_fp8:
+            result['estimate_mode'] = ('fixed mapping analytical, synthetic balanced routing, '
+                'routed experts MXFP4 to MXFP8, MXFP8 Cube with FP32 accumulation')
         result['expert_matmul'] = self.h.get('expert_matmul','panel')
         result['expert_panel_stats'] = dict(self.panel_stats)
         if self.panel_cache_layout is not None:
@@ -161,9 +178,40 @@ class PanelGemmMixin:
         rate = self.h['vec_bytes_per_cycle']*self.h['core_hz']*self.h['vec_efficiency']
         return 320 + math.ceil(max(elements*4, traffic)*66e9/rate)
 
-    def _cube_ticks(self, work, instructions=1):
-        rate = self.h['cube_flops_per_s_per_core']['bf16'] * self.h['cube_efficiency']
+    def _cube_ticks(self, work, instructions=1, m=None, width=None):
+        if self.h.get('pe_model')=='ssm' and m:
+            from .pe4 import panel_ticks
+            return panel_ticks(m,width,instructions)
+        dtype = 'fp8' if self.routed_fp8 else 'bf16'
+        rate = self.h['cube_flops_per_s_per_core'][dtype] * self.h['cube_efficiency']
         return 640*instructions + math.ceil(work*66e9/rate)
+
+    @property
+    def routed_fp8(self):
+        return self.h.get('routed_expert_fp8')
+
+    def _operand_bytes(self, elements):
+        if self.routed_fp8:
+            assert elements%32 == 0
+            return elements*33//32
+        return elements*2
+
+    def _partial_add_ticks(self,width):
+        if self.h.get('ssm_vector_templates'):
+            from .ssm_ops import execution_cycles
+            return 40*execution_cycles('add',width//2)
+        return 40*(19 if width==16 else 43)
+
+    def _fp8_cast_workers(self, elements):
+        cfg = self.routed_fp8
+        tiles,tail = divmod(elements,cfg['convert_elements'])
+        assert not tail
+        pes = self.h['ssm_vector']['pes']
+        ticks = cfg['convert_cycles']*66_000_000_000//self.h['core_hz']
+        if self.h.get('ssm_vector_templates'):
+            from .ssm_ops import execution_cycles
+            ticks=40*execution_cycles('fp4_fp8',cfg['convert_elements']//32)
+        return tuple(((tiles+pes-1-pe)//pes)*ticks for pe in range(pes))
 
     def _panel_gemm(self, card, op, key, tiles, decoded=None, *, weights_ready=None):
         s = self.s
@@ -186,12 +234,15 @@ class PanelGemmMixin:
                           for _,rows,_ in tiles)
         short = compact_m.count(16)
         if short:
-            self.panel_stats['bf16_m16_tail_tiles'] = self.panel_stats.get('bf16_m16_tail_tiles',0)+short
-            self.panel_stats['bf16_tail_padded_flops_saved'] = (
-                self.panel_stats.get('bf16_tail_padded_flops_saved',0)+short*2*16*k*n)
+            dtype = 'fp8' if self.routed_fp8 else 'bf16'
+            self.panel_stats[dtype+'_m16_tail_tiles'] = self.panel_stats.get(dtype+'_m16_tail_tiles',0)+short
+            self.panel_stats[dtype+'_tail_padded_flops_saved'] = (
+                self.panel_stats.get(dtype+'_tail_padded_flops_saved',0)+short*2*16*k*n)
         cell_acc = packed_rhs and mx['accumulator']=='cube_cell_fp32'
         weights = panel_sizes(packed_rhs=packed_rhs)
-        a_prefetch = (self.h.get('nohbm_expert_a_prefetch') and not mx and not short
+        read_ahead = (self.h.get('nohbm_expert_a_prefetch')
+                      or self.h.get('target_expert_a_prefetch') and s.context.get('layer_id',0)<40)
+        a_prefetch = (read_ahead and not mx and not short
                       and len(tiles)==1 and not s.context.get('expert_early_tile'))
         if a_prefetch:
             # Two A panels, the existing two B panels and FP32 scratch.
@@ -207,7 +258,18 @@ class PanelGemmMixin:
             scratch = fields['gate_up_partial_and_accumulator_fp32']
         self.panel_stats['m_tiles'] += len(tiles)
         self.panel_stats['pairs'] += len(tiles) == 2
-        partition = expert_columns(n,len(group),balanced=self.balance_expert_columns)
+        draft = self.draft_panel_layout is not None and s.context.get('layer_id',0)>=40
+        cache_layout = self.draft_panel_layout if draft else self.panel_cache_layout
+        partition = expert_columns(n,len(group),balanced=self.balance_expert_columns and not draft)
+        if s.native is not None and not mx and not s.tracing_card(card):
+            from .panel_costs import panel_plan
+            rows = tuple(row for _,row,_ in tiles)
+            plan_key = (op,group,rows,compact_m,draft)
+            plan = self.panel_plans.get(plan_key)
+            if plan is None:
+                plan = panel_plan(self,op,group,partition,k,rows,compact_m,scratch if short else None,cache_layout)
+                self.panel_plans[plan_key] = plan
+            return s.native.panels(self,card,group,op,tiles,decoded,weights_ready,plan,bool(a_prefetch))
         for lane,(core,n_tiles) in enumerate(zip(group,partition)):
             if not n_tiles:
                 continue
@@ -255,11 +317,14 @@ class PanelGemmMixin:
                     bp = packed(span,width,'fp4')
                     meta = dict(weight_tensor=key, n_offset=col, n_valid=valid, n_size=width, k_offset=start,
                                 k_size=span, panel_buffer=b_slot, shared_m_tiles=len(tiles))
-                    unpack_work = 0 if packed_rhs else (1 if mx else 4)*span*width
-                    b_bytes = bp if packed_rhs else (span*width*33//32 if mx else span*width*2)
+                    unpack_work = 0 if packed_rhs else (1 if mx or self.routed_fp8 else 4)*span*width
+                    b_bytes = bp if packed_rhs else (span*width*33//32 if mx else self._operand_bytes(span*width))
                     cache_key = (op,core,col,start)
                     element_offset = local_width*k+start*width
-                    cache_offset = element_offset*33//32 if mx else element_offset*2
+                    cache_offset = element_offset*33//32 if mx else self._operand_bytes(element_offset)
+                    if self.routed_fp8:
+                        meta.update(lhs_dtype='e4m3+e8m0',rhs_dtype='e4m3+e8m0',
+                                    accumulator_dtype='fp32',scale_block_elements=32)
                     if packed_rhs:
                         assert (M_TILE,width,span)==tuple(timing['shape'])
                         assert 2*bp <= weights['b_pingpong']
@@ -273,7 +338,7 @@ class PanelGemmMixin:
                         if layout and decoded is not None and cache_offset+b_bytes<=layout['bytes']:
                             meta['decoded_panel_sram_address'] = layout['base']+cache_offset
                     elif not packed_rhs and decoded is not None:
-                        layout = self.panel_cache_layout['offsets'][lane]
+                        layout = cache_layout['offsets'][lane]
                         offset = layout[op]+cache_offset
                         assert offset+b_bytes <= layout['end']
                         meta['decoded_panel_offset'] = offset
@@ -284,6 +349,10 @@ class PanelGemmMixin:
                                                self.h['sram_first_ticks']+self._memory_ticks(bp),nbytes=bp,**meta)
                         if packed_rhs:
                             conv = br
+                        elif self.routed_fp8:
+                            workers = self._fp8_cast_workers(unpack_work)
+                            conv = self._panel_event(card,core,op+'.fp4_to_fp8','Vec',[br],max(workers),
+                                                     flops=unpack_work,vec_worker_ticks=workers,**meta)
                         elif mx:
                             groups,tail=divmod(span*width,mx['convert_elements'])
                             assert not tail
@@ -331,7 +400,7 @@ class PanelGemmMixin:
                     for i,(bank,rows,_) in enumerate(tiles):
                         m = compact_m[i]
                         tile_meta = dict(meta,physical_m_rows=m) if m!=M_TILE else meta
-                        a_bytes = m*span*33//32 if mx else m*span*2
+                        a_bytes = m*span*33//32 if mx else self._operand_bytes(m*span)
                         a_waits = [chain[i]]
                         if a_free is not None:
                             a_waits = [a_ready,a_free[b_slot]]
@@ -344,10 +413,13 @@ class PanelGemmMixin:
                                                    40*timing['a_fill_cycles'],nbytes=a_bytes,
                                                    expert_buffer_bank=bank,**meta)
                         work = 2*m*span*width
-                        ticks = mx_cube_ticks if mx else self._cube_ticks(work,span//K_TILE)
+                        ticks = mx_cube_ticks if mx else self._cube_ticks(work,span//K_TILE,m,width)
                         if cell_acc and step:
                             ticks = 40*timing['cube_accumulate_cycles']
-                        cube = self._panel_event(card,core,op+'.panel_accumulate','Cube',[ar,b],
+                        # Only the operand read may bypass the last accumulate
+                        # or column writeback. Gap filling can reorder Cube events.
+                        cube_waits = [ar,b,chain[i]] if a_free is not None else [ar,b]
+                        cube = self._panel_event(card,core,op+'.panel_accumulate','Cube',cube_waits,
                                                  ticks,flops=work,
                                                  expert_buffer_bank=bank,**tile_meta)
                         if a_free is not None:
@@ -360,7 +432,7 @@ class PanelGemmMixin:
                             chain[i] = self._mx_sum_panel(card,core,op,bank,cube,step,partial,vec_cycles,meta)
                         elif m==16:
                             assert width in (16,64) and 3*m*width*4<=scratch['bytes']
-                            chain[i] = self._short_bf16_tail_sum(
+                            chain[i] = self._short_tail_sum(
                                 card,core,op,bank,cube,step,width,scratch['offset'],tile_meta)
                     b_free[b_slot] = max(used,key=lambda d:d.end)
                 if not mx:
@@ -397,7 +469,7 @@ class PanelGemmMixin:
                 result[i].append(done)
         return [s.join(op+'.resident_acc_complete',done) for done in result]
 
-    def _short_bf16_tail_sum(self, card, core, op, bank, cube, step, width, offset, meta):
+    def _short_tail_sum(self, card, core, op, bank, cube, step, width, offset, meta):
         # The M16 path uses an explicit FP32 TADD between K panels.
         # Two alternating sums and one partial fit in each bank.
         size = 16*width*4
@@ -414,8 +486,7 @@ class PanelGemmMixin:
         read = self._panel_event(card,core,op+'.m16_acc_read','SRAM',[partial],
                                  self.h['sram_first_ticks']+self._memory_ticks(2*size),
                                  nbytes=2*size,accumulator_input_offsets_in_bank=(prior,temporary),**fields)
-        cycles = 19 if width==16 else 43
-        update = self._panel_event(card,core,op+'.m16_acc_add','Vec',[read],40*cycles,
+        update = self._panel_event(card,core,op+'.m16_acc_add','Vec',[read],self._partial_add_ticks(width),
                                    flops=size//4,**fields)
         emit = self._panel_event(card,core,op+'.m16_acc_writeback','MEM',[update],40,**fields)
         return self._panel_event(card,core,op+'.m16_acc_write','SRAM',[emit],
@@ -439,10 +510,17 @@ class PanelGemmMixin:
 
     def expert(self, card, slot, count, deps, layer, shared=False, input_jobs=None, tile_outputs=None,
                *, yield_waves=False):
-        if shared or layer>=40 or input_jobs is None or self.h.get('expert_matmul','panel')=='legacy':
+        legacy_draft = layer>=40 and not self.h.get('draft_panels')
+        if shared or legacy_draft or input_jobs is None or self.h.get('expert_matmul','panel')=='legacy':
             if yield_waves:
                 raise ValueError('expert wave scheduling requires routed target panels')
             return super().expert(card,slot,count,deps,layer,shared,input_jobs,tile_outputs)
+        if layer>=40:
+            # Draft receives owner-ordered BF16 rows. The two normal banks and
+            # decoded panels are leased only after all Attention banks drain.
+            assert self.fp8_spools is None and not self.expert_mx
+            assert sum(job['rows'] for job in input_jobs)==count
+            self.panel_stats['draft_rows'] = self.panel_stats.get('draft_rows',0)+count
         waves = self._expert_panel_waves(card,slot,deps,layer,input_jobs,tile_outputs)
         if yield_waves:
             return waves
@@ -452,13 +530,16 @@ class PanelGemmMixin:
         except StopIteration as stop:
             return stop.value
 
-    def _expert_panel_compute(self, card, slot, layer, wave, decoded, *, weights_ready=None):
+    def _expert_panel_compute(self, card, slot, layer, wave, decoded, *, weights_ready=None, input_free=None):
         key = f'{layer}.slot{slot}'
+        # Only the separately allocated up cache is free while Attention
+        # owns both banks. Gate and down still use the temporary early tile.
+        early_up = self.s.context.get('expert_early_tile') and self.h.get('early_up_reuse')
         if (self.packed_expert_rhs and self.expert_mx.get('gate_up_shared_a')
                 and not self.s.context.get('expert_early_tile')):
             gate, up = self._shared_a_gate_up(card,slot,key,wave,weights_ready)
         else:
-            gate = self._panel_gemm(card,'expert.gate',key+'.gate',wave,decoded,weights_ready=weights_ready)
+            gate = self._panel_gemm(card,'expert.gate',key+'.gate',wave,None if early_up else decoded,weights_ready=weights_ready)
             up = self._panel_gemm(card,'expert.up',key+'.up',wave,
                                   decoded if self.up_panel_cache else None,weights_ready=weights_ready)
         inputs = []
@@ -469,13 +550,18 @@ class PanelGemmMixin:
             else:
                 act = self.stage(card,'expert.swiglu',[g,u],rows*2304*18,rows*2304*8,cores=cores)
                 act = self.collective(card,act,rows*2304*2,'expert.local_intermediate',cores)
+            if input_free is not None:
+                # SwiGLU and the activation exchange have finished reading the
+                # gate/up fields. Down reads a disjoint activation field.
+                input_free[bank] = act
             inputs.append((bank,rows,act))
-        return self._panel_gemm(card,'expert.down',key+'.down',inputs,decoded,weights_ready=weights_ready)
+        return self._panel_gemm(card,'expert.down',key+'.down',inputs,None if early_up else decoded,weights_ready=weights_ready)
 
     def multicast_expert_activation(self, card, slot, bank, rows, deps):
         """Distribute the real column ownership of each gated activation."""
         cores = GROUPS[slot]
-        columns_by_core = expert_columns(2304,balanced=self.balance_expert_columns)
+        draft = self.draft_panel_layout is not None and self.s.context.get('layer_id',0)>=40
+        columns_by_core = expert_columns(2304,balanced=self.balance_expert_columns and not draft)
         widths = [sum(valid for _,valid,_ in spans) for spans in columns_by_core]
         payloads = [rows*width*2 for width in widths]
         s = self.s
@@ -505,13 +591,51 @@ class PanelGemmMixin:
         act = self.stage(card,'expert.swiglu',deps,0,0,cores=cores,
                          per_core=[(rows*width*18,rows*width*8) for width in widths],
                          outputs=payloads,**meta)
+        if self.routed_fp8:
+            # Balanced lanes own 144 consecutive columns. Each even lane sends
+            # its last 16 BF16 values to the next lane for a complete MX block.
+            # The original N64 draft shards already own whole blocks.
+            if not draft and self.balance_expert_columns:
+                assert widths == [144]*16
+                moves = [(cores[i],cores[i+1],rows*16*2) for i in range(0,16,2)]
+                act = self.direct_hbm.copy(card,moves,[act],'expert.swiglu_boundary',
+                    'expert_boundary',expert_buffer_bank=bank,physical_slot=slot,
+                    source_offsets={c:offsets[c]+rows*128*2 for c in cores[::2]},
+                    destination_offsets={c:offsets[c]+rows*144*2 for c in cores[1::2]})
+                widths = [128,160]*8
+                columns_by_core = [[(i//2*288+(128 if i%2 else 0),width,width)]
+                                   for i,width in enumerate(widths)]
+            assert all(width%32==0 for width in widths) and sum(widths)==2304
+            payloads = [self._operand_bytes(rows*width) for width in widths]
+            # Read the compact BF16 shards before reusing their storage.
+            ops = self.routed_fp8['quant_ops_per_element']
+            act = self.stage(card,'expert.swiglu_mxfp8_pack',[act],0,0,cores=cores,
+                per_core=[(rows*width*ops,rows*width*2) for width in widths],
+                outputs=payloads,staging_input_offsets=offsets,staging_output_offsets=offsets,
+                output_columns_by_lane=columns_by_core,expert_buffer_bank=bank,
+                storage_dtype='e4m3+e8m0',scale_block_elements=32)
         moves = [(src,dst,size) for src,size in zip(cores,payloads,strict=True) for dst in cores]
         row_columns = tuple(zip(cores,columns_by_core,strict=True))
-        return self.direct_hbm.copy(
+        visible = self.direct_hbm.copy(
             card,moves,[act],'expert.local_intermediate_multicast','expert_activation',
             multicast=True,copy_local=True,expert_buffer_bank=bank,physical_slot=slot,
             source_offsets=offsets,destination_offsets=offsets,
             output_columns_by_source=row_columns)
+        if self.routed_fp8 and rows<M_TILE:
+            return self._pad_mxfp8(card,cores,rows,2304,visible,bank,offsets,'expert.down')
+        return visible
+
+    def _pad_mxfp8(self,card,cores,rows,width,visible,bank,offsets,op):
+        physical = 16 if rows<=16 and self.h.get(
+            'nohbm_expert_down_m16_tail' if width==2304 else 'expert_bf16_m16_tail') else M_TILE
+        if physical==rows:
+            return visible
+        tail = self._operand_bytes((physical-rows)*width)
+        return self.s.join(op+'.padded',[
+            self._panel_event(card,core,op+'.mxfp8_zero_pad','MEM',[visible],
+                40+self._memory_ticks(tail),nbytes=tail,expert_buffer_bank=bank,
+                staging_offset_bytes=offsets[core]+self._operand_bytes(rows*width))
+            for core in cores])
 
     def _shared_a_gate_up(self, card, slot, key, wave, weights_ready):
         """Two independent FP32 chains consume one activation tile per K panel."""
@@ -596,10 +720,13 @@ class PanelGemmMixin:
         tile = 0
         separate = getattr(self,'routed_expert_region',None) if layer<40 else None
         prefetch_weights = self.h.get('expert_prefetch_panel_weights',False)
+        # Immutable for this expert's invocation only. The next layer can
+        # reuse the same address range after the existing bank release.
+        decoded = {} if self.panel_cache_layout is not None and len(input_jobs)>2 else None
         isolated = self.early_index_panel_layout
         double = isolated is not None and 'bank_stride_bytes' in isolated and slot in isolated['groups']
         early = isolated if double or layer in self.m['index_source_layers'] else self.early_panel_layout
-        if not separate and early and slot in early['groups'] and input_jobs and input_jobs[0]['rows']==M_TILE:
+        if layer<40 and not separate and early and slot in early['groups'] and input_jobs and input_jobs[0]['rows']==M_TILE:
             # The shallow slot can alias scratch from the previous layer.
             # Also wait for every receive covering this M32 tile.
             acquire = self.early_panel_ready[card]
@@ -624,8 +751,12 @@ class PanelGemmMixin:
                                  bf16_input_offset=shift+early['fields']['input_bf16']['offset'])
                 token = self.expert_input(card,slot,M_TILE,incoming,False,**placement)
                 weights_ready = s.join('expert.weight_buffers_ready',incoming) if prefetch_weights else None
-                output, = self._expert_panel_compute(card,slot,layer,[(bank,M_TILE,token)],None,
+                warm = decoded if self.h.get('early_up_reuse') else None
+                output, = self._expert_panel_compute(card,slot,layer,[(bank,M_TILE,token)],warm,
                                                      weights_ready=weights_ready)
+                if warm is not None:
+                    assert all(key[0]=='expert.up' for key in warm)
+                    self.panel_stats['early_up_tiles'] = self.panel_stats.get('early_up_tiles',0)+1
                 done.append(self.expert_output(card,slot,M_TILE,output,output_row_offset=index*M_TILE))
                 banks[index] = done[-1]
                 if tile_outputs is not None:
@@ -650,9 +781,20 @@ class PanelGemmMixin:
                 tile = index+1
         reuse = self.reuse_expert_weights
         pair_wait = self.h.get('expert_pair_wait_ticks',0)
-        # Immutable for this expert's invocation only. The next layer can
-        # reuse the same address range after the existing bank release.
-        decoded = {} if self.panel_cache_layout is not None and len(input_jobs)>2 else None
+        stream_inputs = self.h.get('stream_expert_inputs') and layer<40
+        input_free = [None,None] if stream_inputs else None
+        if stream_inputs:
+            if not (self.h.get('no_hbm') and self.fp8_spools is not None and self.panel_cache_layout
+                    and self.h.get('moe_receiver_append') and not self.expert_mx and not separate):
+                raise ValueError('input streaming requires fixed activation banks and ordered FP8 inboxes')
+            from .hbm_workload import BF16_HIDDEN_ROW, MXFP8_HIDDEN_ROW
+            fields,stride = compact_panel_fields(self.pipeline_layout)
+            assert stride==self.panel_cache_layout['bank_bytes']
+            assert fields['gate_fp32']['bytes'] >= M_TILE*MXFP8_HIDDEN_ROW
+            assert fields['input_bf16']['bytes'] >= M_TILE*BF16_HIDDEN_ROW
+        elif separate:
+            fields,stride = separate['fields'],separate['bank_stride_bytes']
+
         def input_deps(index):
             old = banks[index%2]
             return [initial,*input_jobs[index]['deps'],*([old] if old is not None else [])]
@@ -694,21 +836,42 @@ class PanelGemmMixin:
                 self.pipeline_stats['max_inflight_tiles'] = max(self.pipeline_stats['max_inflight_tiles'], 2 if active or wave else 1)
                 self.pipeline_stats['overlapping_tile_starts'] += bool(active or wave)
                 placement = dict(input_row_offset=index*M_TILE,input_rows=rows)
-                if separate:
-                    fields = separate['fields']
-                    base = bank*separate['bank_stride_bytes']
+                if separate or stream_inputs:
+                    base = bank*stride
                     placement.update(expert_buffer_bank=bank,
                                      packed_input_offset=base+fields['gate_fp32']['offset'],
                                      bf16_input_offset=base+fields['input_bf16']['offset'])
+                if self.routed_fp8 and layer>=40:
+                    # Receive draft BF16 into the idle down scratch. Use
+                    # the input field for packed A until up completes.
+                    draft_fields,draft_stride = compact_panel_fields(self.pipeline_layout)
+                    placement.update(expert_buffer_bank=bank,
+                        packed_input_offset=bank*draft_stride+draft_fields['input_bf16']['offset'],
+                        bf16_input_offset=bank*draft_stride+draft_fields['down_accumulator_fp32']['offset'])
                 if self.expert_mx:
                     placement.update(retain_mxfp8=True,expert_buffer_bank=bank)
                 if 'physical_input_ranges' in input_jobs[index]:
                     placement['input_ranges'] = input_jobs[index]['physical_input_ranges']
-                token = self.expert_input(card,slot,rows,waits,False,**placement)
+                if stream_inputs and input_free[bank] is not None:
+                    # Only the inbox copy and conversion may start early.
+                    # Hold all compute and its weight buffers until bank drain.
+                    prior = input_free[bank]
+                    assert prior.end <= banks[bank].end
+                    incoming = [initial,prior,*input_jobs[index]['deps']]
+                    if self.h.get('expert_unpack_rows'):
+                        placement['unpack_rows'] = self.h['expert_unpack_rows']
+                    data = self.expert_input(card,slot,rows,incoming,False,**placement)
+                    stats = self.panel_stats
+                    stats['input_lookaheads'] = stats.get('input_lookaheads',0)+1
+                    stats['inputs_before_output'] = stats.get('inputs_before_output',0)+(data.end<banks[bank].end)
+                    token = s.join('expert.input_and_output_ready',[data,banks[bank]])
+                else:
+                    token = self.expert_input(card,slot,rows,waits,False,**placement)
                 if separate:
                     self.pipeline_stats['separate_expert_early_inputs'] += token.end<self.wave_bank_release[card].end
                 wave.append((bank,rows,token))
-            down = self._expert_panel_compute(card,slot,layer,wave,decoded,weights_ready=weights_ready)
+            down = self._expert_panel_compute(card,slot,layer,wave,decoded,weights_ready=weights_ready,
+                                              input_free=input_free)
             for i,((bank,rows,_),token) in enumerate(zip(wave,down)):
                 out = self.expert_output(card,slot,rows,token,output_row_offset=(tile+i)*M_TILE)
                 banks[bank] = out

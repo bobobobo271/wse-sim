@@ -39,11 +39,11 @@ class GemmPipelineMixin:
         costs = (h['sram_first_ticks'] + math.ceil(traffic * 66e9 / h['sram_Bps_per_core']),
                  640 + math.ceil(flops * 66e9 / (h['cube_flops_per_s_per_core'][dtype] * h['cube_efficiency']))
                  if unit == 'Cube' else
-                 320 + math.ceil(max(traffic, flops * 4) * 66e9 / (256 * h['core_hz'] * h['vec_efficiency'])),
+                 320 + math.ceil(max(traffic, flops * 4) * 66e9 / (h.get('vec_bytes_per_cycle',256) * h['core_hz'] * h['vec_efficiency'])),
                  40 + math.ceil(written * 66e9 / h['sram_Bps_per_core']))
         row = self.ledger[name]
         row['FLOPs'] += flops; row['logical_bytes'] += traffic; row['calls'] += 1
-        if not s.capture or s.context.get('iteration_id') != 1:
+        if not s.tracing_card(card) and not s.pe_mode:
             ready = max((d.end for d in deps), default=0)
             write_unit = 'SRAM' if h.get('no_hbm') else 'MEM'
             for suffix, duration, nb, f in zip(('SRAM', unit, write_unit), costs,

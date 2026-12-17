@@ -4,6 +4,7 @@ M32/K128/N64 template counts are aggregated, with explicit M-tail padding,
 per-core N tiles and Vec K-reduction. Routed weights are physically resident.
 """
 import math
+from functools import lru_cache
 from array import array
 from collections import defaultdict
 from heapq import heappop, heappush
@@ -17,14 +18,24 @@ from .compression_projection import COMPRESSION_DIE_CORES, compression_split_ena
 from .network import hbm_router
 from .pipeline import bank_layout, route_ready_groups
 from .vector_cost import vector_workers
-from .attention_reductions import column_projection_layers, die_projection_groups, output_projection_column_workers
+from .pe4 import vector_kind
+from .ssm_ops import swiglu_workers
+from .attention_reductions import (column_projection_layers, die_projection_groups,
+    die_projection_columns, uses_die_projection, output_projection_column_workers)
 from .attention_dataflow import distributed_qa_workers
+
+@lru_cache(maxsize=1024)
+def _uniform_stage_parts(flops, traffic, count):
+    return tuple((split(flops,count,i),split(traffic,count,i)) for i in range(count))
+
 
 class Workload(PreviousWorkload):
     def __init__(self,h,m,batch,capture=False,scheduling_policy="gap_backfill",pipeline_policy="serial"):
         assert batch in [512,1024,2048,4096,8192,16384]
         self.h=h;self.m=m;self.batch=batch;self.b=batch//64;self.ep=64;self.optimized=True
         self.s=Scheduler(h,capture,scheduling_policy);resources(self.s)
+        self.kv_worker_costs = {}
+        self.matrix_costs = {}
         self.ledger=defaultdict(lambda:{'FLOPs':0,'logical_bytes':0,'calls':0})
         self.state={};self.iteration=0;self.route_cursor=0
         self.current_cores=MAIN;self.weights={};self.allocations=[]
@@ -57,18 +68,39 @@ class Workload(PreviousWorkload):
         rng=np.random.default_rng(h['seed'])
         prefer_owner_server=h.get('moe_replica_owner_server',False)
         split_entry_only = h.get('moe_split_dispatch_entry_only',False)
+        # The driver may use only a cold prefix. Still generate *all* expert
+        # choices and totals for both iterations: these size the fixed inboxes.
+        # Avoid building inactive relay packets and row records.
+        used_routes = h.get('_driver_route_range',range(86))
         for it in range(2):
             for layer in [40,41,42,*range(40)]:
                 draft=layer>=40;ne,top,q=(128,3,self.b*3) if draft else (384,6,self.b*4)
                 split_dispatch = (not draft and h.get('moe_split_dispatch',False)
                                   and (not split_entry_only or layer==0))
                 direct_windows = (q+direct_window_rows-1)//direct_window_rows if direct_window_rows else 0
-                route={};totals=np.zeros((64,3 if draft else 7),dtype=np.int64)
+                route={}
+                # Avoid a NumPy scalar read/write for every contribution.
+                totals = [[0]*(3 if draft else 7) for _ in range(64)]
                 group_masks={}
                 row_order={} if stream_returns and not draft else None
                 return_ids={} if h.get('nohbm_return_inbox') and not draft else None
                 relay_records={} if relay_flag and not draft else None
-                for owner in range(64):
+                need_packets = len(self.routing) in used_routes
+                if not need_packets:
+                    owners = np.arange(64)[:,None,None]
+                    ids = (rng.integers(0,ne,(64,q,1))+np.arange(top)*17)%ne
+                    card = ids%64
+                    alt = (card+32)%64
+                    replica = ((owners+np.arange(q)[None,:,None]+layer)%2).astype(bool)
+                    if prefer_owner_server:
+                        replica = np.where(owners//8==card//8,False,
+                                           np.where(owners//8==alt//8,True,replica))
+                    replica = (ids<64) & replica
+                    width = 3 if draft else 7
+                    dest = np.where(replica,alt,card)
+                    slot = np.where(replica,width-1,ids//64)
+                    totals = np.bincount((dest*width+slot).ravel(),minlength=64*width).reshape(64,width)
+                for owner in range(64 if need_packets else 0):
                     # Uniform starting expert, fixed coprime spacing: distinct top-k.
                     ids=(rng.integers(0,ne,(q,1))+np.arange(top)*17)%ne
                     counts=defaultdict(int)
@@ -77,7 +109,7 @@ class Workload(PreviousWorkload):
                     row_ids=defaultdict(lambda: array('H')) if return_ids is not None else None
                     relay_tokens=defaultdict(list) if relay_records is not None else None
                     encoded=bytearray() if relay_records is not None else None
-                    for qi,row in enumerate(ids):
+                    for qi,row in enumerate(ids.tolist()):
                         group_bit=1 << (qi//combine_rows) if combine_rows else 0
                         placements=(physical(int(expert),owner,qi,layer,draft,
                                              prefer_owner_server=prefer_owner_server) for expert in row)
@@ -104,7 +136,8 @@ class Workload(PreviousWorkload):
                                 bucket=(card,slot,qi//direct_window_rows-direct_windows)
                             else:
                                 bucket = (card,slot,qi//128) if split_dispatch else (card,slot)
-                            counts[bucket]+=1;totals[card,slot]+=1
+                            counts[bucket]+=1
+                            totals[card][slot] += 1
                             if combine_rows:
                                 masks[bucket] |= group_bit
                             if groups is not None:
@@ -120,6 +153,7 @@ class Workload(PreviousWorkload):
                     route[owner]=dict(counts)
                     if combine_rows:
                         group_masks[owner]=dict(masks)
+                totals = np.asarray(totals,dtype=np.int64)
                 assert int(totals.sum())==64*q*top
                 self.routing.append(route);self.route_totals.append(totals)
                 if h.get('nohbm_return_inbox'):
@@ -177,7 +211,7 @@ class Workload(PreviousWorkload):
                     yield f'{layer}.q_a',k,n,dt,distributed_qa_workers()
                 elif name == 'wo_b' and layer in column_projection_layers(self.h):
                     yield f'{layer}.wo_b',k,n,dt,output_projection_column_workers()
-                elif name == 'wo_b' and layer==2 and self.h.get('nohbm_wo_b_l2_die_k'):
+                elif name == 'wo_b' and uses_die_projection(self.h,layer):
                     groups = die_projection_groups()
                     for group,lanes in enumerate(groups):
                         yield f'{layer}.wo_b.{group}',k//len(groups),n,dt,lanes
@@ -242,6 +276,9 @@ class Workload(PreviousWorkload):
             shards=columns(n,len(cores));entry=[]
             split_mhc=self.h.get('mhc_split_k',False) and name.endswith(('.mhc_attn','.mhc_ffn'))
             projection_group = int(name.rsplit('.', 1)[-1]) if '.wo_b.' in name else None
+            if projection_group is not None and int(name.split('.')[0]) in self.h.get('die_projection_layers',()):
+                assert k==2048 and n==5120 and len(cores)==32
+                shards = die_projection_columns()
             if split_mhc:
                 cores=MHC_CORES
                 assert k%(128*len(cores))==0
@@ -263,6 +300,7 @@ class Workload(PreviousWorkload):
                 if projection_group is not None:
                     entry[-1]['k_range']=(projection_group*local_k,local_k)
             self.weights[name]={'k':k,'n':n,'dtype':dt,'shards':entry}
+        self.fixed_layouts = dict(self.weights)
         kv=356*(3*(126976//2)+126976+self.b*(3*((4096+8)//2)+4096+8))
         swa=self.b*43*136*528
         dense=9846748608+1340866560+114247680+7932874632-3*128*18800640
@@ -284,7 +322,7 @@ class Workload(PreviousWorkload):
 
     def stage(self,card,name,deps,flops,traffic,*,unit='Vec',dtype='bf16',shape=None,cores=None,per_core=None,output_bytes=None,outputs=None,kv_formats=None,cube_flops_per_cycle=None,cube_launches=1,staging_output_spans=None,**meta):
         cores=tuple(cores or self.current_cores);s=self.s;deps=tuple(deps)
-        parts=per_core or [(split(int(flops),len(cores),i),split(int(traffic),len(cores),i)) for i in range(len(cores))]
+        parts=per_core or _uniform_stage_parts(int(flops),int(traffic),len(cores))
         if self.h.get('mhc_distributed_norm') and s.context.get('layer_id',40)<40 and name in (
                 'mHC.attn_post','mHC.ffn_post'):
             rows = flops//(5120*40)
@@ -294,19 +332,51 @@ class Workload(PreviousWorkload):
             if self.h.get('mhc_carried_mix'):
                 deps += (self.carried_coefficients(card,name,start,s.context['layer_id']),)
                 meta.update(coefficient_layer_id=s.context['layer_id'],coefficient_role=name.split('.')[1].split('_')[0])
-        flops=sum(f for f,n in parts);traffic=sum(n for f,n in parts)
-        self.ledger[name]['FLOPs']+=flops;self.ledger[name]['logical_bytes']+=traffic;self.ledger[name]['calls']+=1
         if unit=='Cube':
             peak = (self.h['cube_flops_per_s_per_core'][dtype] if cube_flops_per_cycle is None
                     else cube_flops_per_cycle*self.h['core_hz'])
             cube_rate = peak*self.h['cube_efficiency']
+        trace = s.tracing_card(card)
+        fused = None
+        if (unit=='Vec' and name in ('expert.swiglu','shared.swiglu')
+                and self.h.get('ssm_vector_templates')):
+            # With the existing policy there are two FP32 operands per output.
+            # Partition by the actual byte count, not a possibly rounded FLOP share.
+            if per_core is None:
+                # Keep whole FP32 pairs on the same core, also on uneven splits.
+                assert traffic%8==0 and flops==18*(traffic//8)
+                elements=[split(traffic//8,len(cores),i) for i in range(len(cores))]
+                parts=[(18*m,8*m) for m in elements]
+            else:
+                assert all(n%8==0 for _,n in parts)
+                elements=[n//8 for _,n in parts]
+            fused=tuple(swiglu_workers(m) for m in elements)
+            if outputs is None and output_bytes is None:
+                outputs=[2*m for m in elements]  # BF16, two bytes per output
+        if (not trace and s.native is not None and unit in ('Cube','Vec')
+                and staging_output_spans is None):
+            calibrated = fused
+            if kv_formats is not None and 'ssm_vector' in self.h:
+                # The SSM calibration is fixed for this workload. Cache only
+                # each lane's prescribed duration, not its queue position.
+                signature = tuple(kv_formats)
+                calibrated = self.kv_worker_costs.get(signature)
+                if calibrated is None:
+                    calibrated = tuple((tuple if s.pe_mode else max)(vector_workers(self.h,'kv',*fmt)) for fmt in signature)
+                    self.kv_worker_costs[signature] = calibrated
+            rate = cube_rate if unit=='Cube' else self.h.get('vec_bytes_per_cycle',256)*self.h['core_hz']*self.h['vec_efficiency']
+            return s.native.stage(s,card,cores,parts,deps,self.ledger[name],unit=='Cube',rate,cube_launches,outputs,output_bytes,calibrated,vector_kind(name) if s.pe_mode else 1)
+        flops=sum(f for f,n in parts);traffic=sum(n for f,n in parts)
+        self.ledger[name]['FLOPs']+=flops;self.ledger[name]['logical_bytes']+=traffic;self.ledger[name]['calls']+=1
         ready=max((d.end for d in deps),default=0);ends=[]
         for i,(c,(f,n)) in enumerate(zip(cores,parts)):
             if not f and not n:continue
             key=f'System/Cards/Card {card}/Die {c//34}/Core {c}'
             read_ticks=self.h['sram_first_ticks']+math.ceil(n*66e9/self.h['sram_Bps_per_core'])
-            ct=640*cube_launches+math.ceil(f*66e9/cube_rate) if unit=='Cube' else 320+math.ceil(max(n,f*4)*66e9/(256*self.h['core_hz']*self.h['vec_efficiency']))
-            workers=()
+            ct=640*cube_launches+math.ceil(f*66e9/cube_rate) if unit=='Cube' else 320+math.ceil(max(n,f*4)*66e9/(self.h.get('vec_bytes_per_cycle',256)*self.h['core_hz']*self.h['vec_efficiency']))
+            workers=fused[i] if fused is not None else ()
+            if workers:
+                ct=max(workers)
             if kv_formats is not None and 'ssm_vector' in self.h:
                 workers=vector_workers(self.h,'kv',*kv_formats[i])
                 ct=max(workers)
@@ -316,7 +386,7 @@ class Workload(PreviousWorkload):
                 assert len(cores)==1 and sum(size for _,size in staging_output_spans)==written
                 wt=sum(40+math.ceil(size*66e9/self.h['sram_Bps_per_core']) for _,size in staging_output_spans)
             write_port=key+('/SRAM' if self.h.get('no_hbm') else '/MEM')
-            if not s.capture or s.context.get('iteration_id')!=1:
+            if not trace and not s.pe_mode:
                 t=ready
                 for resource,duration,nb,ff in [(key+'/SRAM',read_ticks,n,0),(key+'/'+unit,ct,0,f),(write_port,wt,written,0)]:
                     start,end=s.allocate(resource,t,duration);st=s.stats[resource]
@@ -443,30 +513,42 @@ class Workload(PreviousWorkload):
                     for c,tiles in zip(cores,partition)]
         miss=sum(x['bytes'] for x in shards if not x['resident'])
         loaded=self.weight_refill(card,shards,deps,name+'.weight_refill',key) if miss else self.s.join(name+'.resident',deps)
-        mt=math.ceil(m/32);kp=math.ceil(k/128)*128
-        split_k='k_range' in shards[0]
-        parts=[];converted=[];reductions=[]
-        for shard in shards:
-            width=sum(pad for _,_,pad in shard['columns']);valid=sum(v for _,v,_ in shard['columns'])
-            if not width:
-                parts.append((0,0));converted.append((0,0));reductions.append((0,0));continue
-            local_k=shard['k_range'][1] if split_k else k
-            local_padded_k=math.ceil(local_k/128)*128
-            f=2*(mt*32)*local_padded_k*width
-            # Fixed M tiles reuse resident backing but refill local tile operands.
-            traffic=mt*(shard['bytes']+32*local_padded_k*2)+m*width*4
-            parts.append((f,traffic));converted.append((mt*local_k*width*4,mt*(shard['bytes']+local_k*width*2)))
-            reductions.append((max(0,local_padded_k//128-1)*mt*32*width,mt*32*width*8))
+        # Only the fixed layout is cacheable. Residency changes while a weight is
+        # staged, so the actual refill and dependency join above run on every call.
+        cacheable = (self.s.native is not None and key in self.weights and
+                     self.weights[key] is self.fixed_layouts.get(key))
+        cost_key = key,m
+        plan = self.matrix_costs.get(cost_key) if cacheable else None
+        if plan is None:
+            mt=math.ceil(m/32);kp=math.ceil(k/128)*128
+            split_k='k_range' in shards[0]
+            parts=[];converted=[];reductions=[];valid_rows=[]
+            for shard in shards:
+                width=sum(pad for _,_,pad in shard['columns']);valid=sum(v for _,v,_ in shard['columns'])
+                valid_rows.append(m*valid)
+                if not width:
+                    parts.append((0,0));converted.append((0,0));reductions.append((0,0));continue
+                local_k=shard['k_range'][1] if split_k else k
+                local_padded_k=math.ceil(local_k/128)*128
+                f=2*(mt*32)*local_padded_k*width
+                # Fixed M tiles reuse resident backing but refill local tile operands.
+                traffic=mt*(shard['bytes']+32*local_padded_k*2)+m*width*4
+                parts.append((f,traffic));converted.append((mt*local_k*width*4,mt*(shard['bytes']+local_k*width*2)))
+                reductions.append((max(0,local_padded_k//128-1)*mt*32*width,mt*32*width*8))
+            plan = mt,kp,split_k,parts,converted,reductions,valid_rows
+            if cacheable:
+                self.matrix_costs[cost_key] = plan
+        mt,kp,split_k,parts,converted,reductions,valid_rows = plan
         if storage=='fp4':
             loaded=self.stage(card,name+'.fp4_unpack_scale',[loaded],0,0,cores=cores,per_core=converted,output_bytes=0,
                 logical_dtype='fp4_packed+scale32',converted_dtype='bf16',scratch_max_bytes=2*128*64*2)
         compute_dtype=self.h['fp4_compute_dtype'] if storage=='fp4' else storage
-        compute=self.stage(card,name,[loaded],0,0,unit='Cube',dtype=compute_dtype,cores=cores,per_core=parts,outputs=[m*sum(v for _,v,_ in x['columns'])*4 for x in shards],shape=[m,k,n],
+        compute=self.stage(card,name,[loaded],0,0,unit='Cube',dtype=compute_dtype,cores=cores,per_core=parts,outputs=[count*4 for count in valid_rows],shape=[m,k,n],
                 logical_FLOPs=2*m*k*n,padded_M=mt*32,padded_K=kp,tile=[32,128,64],weight_tensor=key,
                 output_columns_by_lane=[x['columns'] for x in shards],group_id=next((g for g,v in enumerate(GROUPS) if tuple(cores)==v),-1))
         if result_bytes is None:
             result_bytes = 4 if split_k else 2
-        return self.stage(card,name+'.k_reduce',[compute],0,0,cores=cores,per_core=reductions,outputs=[m*sum(v for _,v,_ in x['columns'])*result_bytes for x in shards],
+        return self.stage(card,name+'.k_reduce',[compute],0,0,cores=cores,per_core=reductions,outputs=[count*result_bytes for count in valid_rows],
                           reduction='FP32 partial sum across K128 tiles; no free allreduce')
 
     def mhc_coefficients(self,card,dep,q,name,key):
@@ -1018,6 +1100,8 @@ class Workload(PreviousWorkload):
             end=s.join('iteration.complete',done);finished.append(end.end);deps=[end]*64
             if after_layer is not None:
                 after_layer(43, end.end)
+            if s.native is not None and s.native.defer_counters:
+                s.native.publish()
             assert max(s.free.values(),default=0)<=end.end, 'step finished with pending service'
             s.advance_frontier(end.end)
             ledgers.append({k:dict(v) for k,v in self.ledger.items()})

@@ -16,16 +16,19 @@ class CommSlots:
         self.pool={};self.selected={};self.pending=set()
         self.acquires=0;self.max_bytes=0
         self.restricted_cores = ()
+        self.release_cache = {}
 
     @contextmanager
     def reserve_first_half(self, cores):
         """Keep the first half available for later reservations on these cores."""
         assert not self.restricted_cores and not self.pending and self.count >= 2
+        self.release_cache.clear()
         self.restricted_cores = cores
         try:
             yield
             assert not self.pending
         finally:
+            self.release_cache.clear()
             self.restricted_cores = ()
 
     def usable_slots(self, key):
@@ -33,9 +36,19 @@ class CommSlots:
         return range(start,self.count)
 
     def get(self,key):
-        slots=self.pool.setdefault(key,[None]*self.count)
+        slots = self.pool.get(key)
+        if slots is None:
+            slots = self.pool[key] = [None]*self.count
         if key not in self.pending:
-            self.selected[key]=min(self.usable_slots(key),key=lambda i: (-1 if slots[i] is None else slots[i].end,i))
+            # First unused slot wins. Otherwise keep the lowest index on ties.
+            best = None
+            for i in self.usable_slots(key):
+                if slots[i] is None:
+                    chosen = i
+                    break
+                if best is None or slots[i].end < best:
+                    best,chosen = slots[i].end,i
+            self.selected[key] = chosen
             self.pending.add(key)
         self.acquires+=1
         return slots[self.selected[key]]
@@ -44,12 +57,21 @@ class CommSlots:
         slots = self.pool.get(key)
         if slots is None:
             return 0
-        return min(0 if slots[i] is None else slots[i].end for i in self.usable_slots(key))
+        best = None
+        for i in self.usable_slots(key):
+            entry = slots[i]
+            if entry is None:
+                return 0
+            if best is None or entry.end < best:
+                best = entry.end
+        return best
+
     def __setitem__(self,key,value):
         if key not in self.selected:raise AssertionError('release without acquisition')
         slot=self.selected[key];old=self.pool[key][slot]
         if old is not None and value.end<old.end:raise AssertionError('lease release moved backwards')
         self.pool[key][slot]=value;self.pending.discard(key)
+        self.release_cache.pop(key,None)
     def check(self,nbytes):
         if not 0<=nbytes<=self.stride:raise AssertionError('communication slot overflow')
         self.max_bytes=max(self.max_bytes,nbytes)

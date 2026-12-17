@@ -117,13 +117,33 @@ def verify(run, baseline, *, layers=5):
         assert ledger['expert.gate_up.packed_a_fill']['logical_bytes'] > 0
         assert ledger['expert.gate.panel_packed_read']['logical_bytes'] > 0
         assert ledger['expert.up.panel_packed_read']['logical_bytes'] > 0
+    if hardware.get('stream_expert_inputs'):
+        rows = summary['pipeline']['contribution_rows']
+        replicas = len(GROUPS[1])
+        inbox = summary['no_hbm']['sram_backing']
+        assert inbox['expert_inbox_read_bytes'] == rows*MXFP8_HIDDEN_ROW
+        assert inbox['expert_inbox_destination_write_bytes'] == rows*MXFP8_HIDDEN_ROW*(1+replicas)
+        if hardware.get('routed_expert_fp8'):
+            assert 'expert.mxfp8_unpack' not in summary['workload_ledger']
+        else:
+            unpack = summary['workload_ledger']['expert.mxfp8_unpack']
+            assert unpack['logical_bytes'] == rows*MXFP8_HIDDEN_ROW*replicas
+            assert unpack['FLOPs'] == rows*5120*3*replicas
+        panel = summary['layers'][-1]['panel']
+        assert 0 <= panel['inputs_before_output'] <= panel['input_lookaheads']
     if hardware.get('nohbm_expert_activation_multicast'):
         elements = summary['pipeline']['contribution_rows']*2304
         assert summary['workload_ledger']['expert.swiglu']['FLOPs'] == elements*18
         assert summary['workload_ledger']['expert.swiglu']['logical_bytes'] == elements*8
         activation = summary['no_hbm']['sram_backing']
-        assert activation['expert_activation_read_bytes'] == elements*2
-        assert activation['expert_activation_destination_write_bytes'] == elements*2*16
+        size = elements*2
+        if hardware.get('routed_expert_fp8'):
+            size = elements*33//32
+            assert summary['workload_ledger']['expert.swiglu_mxfp8_pack']['logical_bytes']==elements*2
+            if hardware.get('expert_balanced_columns'):
+                assert activation['expert_boundary_read_bytes']==rows*8*16*2
+        assert activation['expert_activation_read_bytes'] == size
+        assert activation['expert_activation_destination_write_bytes'] == size*16
     assert memory['ssd_engram_bytes'] + memory['kv_bytes'] + memory['swa_bytes'] < SSD_CAPACITY
     live_history = memory['kv_bytes']
     if hardware.get('nohbm_archive_inactive_kv'):

@@ -55,6 +55,7 @@ class SelectedKVCache:
         self.stats = dict(fill_kv_rows=0,hit_kv_rows=0,prefix_copy_bytes=0)
         if w.h.get('attention_share_selected_kv_on_die'):
             self.stats.update(die_shared_converted_rows=0,die_shared_payload_bytes=0)
+        self.reindex = w.h.get("reuse_index_groups", False)
         self.index_sources = tuple(w.m['index_source_layers'])
         self.kv_sources = tuple(w.m['kv_source_layers'])
         size = len(dedicated)*self.bytes_per_wave
@@ -81,9 +82,8 @@ class SelectedKVCache:
             return None
         index = max(source for source in self.index_sources if source<=layer)
         kv = max(source for source in self.kv_sources if source<=layer)
-        # Later reindex-only layers choose a new selection over the same KV.
-        # Keep this path on a pair published together by a full-scan source.
-        return (iteration,kv,index) if kv==index else None
+        # A new index over the same KV requires a fresh fill and a new tag.
+        return (iteration,kv,index) if self.reindex or kv==index else None
 
     def offsets(self, cores, first, query):
         slot = self.wave_slots[first//32]
@@ -93,8 +93,26 @@ class SelectedKVCache:
             return {core:self.engram_bases[core]+offset for core in cores}
         return {core:self.bases[core]+slot*self.bytes_per_wave+offset for core in cores}
 
+    def release_to_engram(self, card, iteration, layer):
+        """Wait for every head group that read the aliased wave before projection."""
+        if self.engram_wave is None or (layer==1 and iteration==0):
+            return ()
+        if layer not in (1,14):
+            raise ValueError('unexpected Engram consumer')
+        previous = (iteration,13) if layer==14 else (iteration-1,39)
+        first = self.engram_wave*32
+        expected = self.version(*previous,first)
+        readers = []
+        for g in self.groups:
+            entry = self.entries.get((card,first,g))
+            if entry is None or entry.version!=expected or entry.final_reader is None:
+                raise ValueError('missing last reader of the KV wave shared with Engram')
+            readers.append(entry.final_reader)
+        self.stats['engram_alias_readers'] = self.stats.get('engram_alias_readers',0)+len(readers)
+        return tuple(readers)
+
     def wait_for_engram(self, card, layer, first):
-        if layer==2 and first//32==self.engram_wave:
+        if layer in (2,14) and first//32==self.engram_wave:
             return [self.engram_release[card]]
         return []
 
