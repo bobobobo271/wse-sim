@@ -1358,7 +1358,10 @@ class NoHBMWorkload(AttentionMoEOverlapWorkload):
             self.kv_stats['die_cached_selected_rows'] += rows
         cached_sizes, ready = self.selected_kv_waves[key]
         assert sizes == cached_sizes
-        use_retained = layer in (3,4) and self.h.get('nohbm_read_retained_kv_in_place')
+        # Only skip a staging write when the consumer reads the retained
+        # allocation. Refreshes still populate both owner and live buffers.
+        reuse_early = extended and 5 <= layer < 40 and not fill and self.h.get('nohbm_early_selected_kv')
+        use_retained = (layer in (3,4) or reuse_early) and self.h.get('nohbm_read_retained_kv_in_place')
         local = self.s.join('attention.packed_kv_retained_visible',[ready,*deps]) if use_retained else None
         waits = [ready,*deps]
         if (layer in (3,4) or (extended and not fill)) and self.h.get('nohbm_reused_kv_query_pipeline'):

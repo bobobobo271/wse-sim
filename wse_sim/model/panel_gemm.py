@@ -245,6 +245,14 @@ class PanelGemmMixin:
                       or self.h.get('target_expert_a_prefetch') and s.context.get('layer_id',0)<40)
         a_prefetch = (read_ahead and not mx and not short
                       and len(tiles)==1 and not s.context.get('expert_early_tile'))
+        # A single M32 tile owns both existing FP32 chains. Alternate
+        # columns so the next Cube can start while Vec drains its predecessor.
+        overlap = bool(a_prefetch and self.routed_fp8 and self.h.get('expert_overlap_cast'))
+        # Odd K-panel counts (Down has five) must carry the ping-pong
+        # phase across N columns. Never reuse a live operand slot.
+        rotate = bool(self.routed_fp8 and self.h.get('expert_rotate_panels'))
+        if overlap:
+            assert 2*M_TILE*N_TILE*4 <= weights['fp32_chains']
         if a_prefetch:
             # Two A panels, the existing two B panels and FP32 scratch.
             assert 2*weights['a_tile']+weights['b_pingpong']+weights['fp32_chains'] <= BF16_CELLREG_BYTES
@@ -270,7 +278,7 @@ class PanelGemmMixin:
             if plan is None:
                 plan = panel_plan(self,op,group,partition,k,rows,compact_m,scratch if short else None,cache_layout)
                 self.panel_plans[plan_key] = plan
-            return s.native.panels(self,card,group,op,tiles,decoded,weights_ready,plan,bool(a_prefetch))
+            return s.native.panels(self,card,group,op,tiles,decoded,weights_ready,plan,bool(a_prefetch),overlap,rotate)
         for lane,(core,n_tiles) in enumerate(zip(group,partition)):
             if not n_tiles:
                 continue
@@ -287,6 +295,8 @@ class PanelGemmMixin:
             a_ready = chain[0]
             a_free = [None,None] if a_prefetch else None
             local_width = 0
+            pending_write = None
+            phase = 0
             for col, valid, width in n_tiles:
                 assert width <= N_TILE
                 partial = M_TILE*width*4
@@ -311,7 +321,7 @@ class PanelGemmMixin:
                     vec_cycles = mx['vec_add_fp32_cycles']
                 for step, start in enumerate(range(0, k, K_PANEL)):
                     span = min(K_PANEL,k-start)
-                    b_slot = step % 2
+                    b_slot = (phase + step) % 2
                     waits = [tiles[0][2] if weights_ready is None else weights_ready]
                     if b_free[b_slot] is not None:
                         waits.append(b_free[b_slot])
@@ -438,6 +448,8 @@ class PanelGemmMixin:
                     b_free[b_slot] = max(used,key=lambda d:d.end)
                 if not mx:
                     self.panel_stats['partial_write_avoided_bytes'] += (k//K_TILE)*M_TILE*width*4*(len(tiles)-short)
+                if rotate:
+                    phase ^= (step + 1) % 2
                 local_width += width
                 for i,(bank,rows,_) in enumerate(tiles):
                     elems = rows*valid
@@ -462,9 +474,19 @@ class PanelGemmMixin:
                                               max(workers) if workers else self._vec_ticks(elems),
                                               flops=elems,vec_worker_ticks=workers,
                                               expert_buffer_bank=bank,n_offset=col)
-                    chain[i] = self._panel_event(card,core,op+'.output_write','MEM',[clear],
+                    write = self._panel_event(card,core,op+'.output_write','MEM',[clear],
                                                  40+self._memory_ticks(elems*2),nbytes=elems*2,
                                                  expert_buffer_bank=bank,n_offset=col)
+                    if overlap:
+                        # Retain the entire write lease until its slot is reused
+                        # two columns later. Always preserve Cube issue order.
+                        if pending_write is not None and pending_write.end > chain[i].end:
+                            chain[i] = pending_write
+                        pending_write = write
+                    else:
+                        chain[i] = write
+            if overlap and pending_write.end > chain[0].end:
+                chain[0] = pending_write
             for i,done in enumerate(chain):
                 self.panel_acc_leases[card,core,tiles[i][0]] = done
                 result[i].append(done)

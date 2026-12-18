@@ -181,6 +181,8 @@
   "nohbm_per_core_weight_staging": true,
   "nohbm_expert_activation_multicast": true,
   "target_expert_a_prefetch": true,
+  "expert_overlap_cast": true,
+  "expert_rotate_panels": true,
   "nohbm_engram_projection_sram": true,
   "nohbm_engram_project_before_returns": true,
   "nohbm_engram_coalesced_input": true,

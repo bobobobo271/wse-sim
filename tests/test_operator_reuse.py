@@ -255,6 +255,31 @@ class ReuseTest(unittest.TestCase):
                 self.assertEqual([t.end for t in visible[0]],[
                     max(e['end_tick'] for e in events if e['selected_query_slot']==q) for q in range(2)])
 
+    def test_in_place_reuse_keeps_owner_dependencies_and_peer_writes(self):
+        for early in (False, True):
+            w = self.selection_fixture()
+            w.h.update(nohbm_early_selected_kv=early, nohbm_read_retained_kv_in_place=True,
+                       nohbm_reused_kv_query_pipeline=True)
+            w.s.context['layer_id'] = 20
+            parts = row_partitions(32)
+            w.selected_delivery(0,parts,0,20,[Done(-1,0)],staging_offset_bytes=2048)
+            fill = w.selected_kv_waves[0,0,0][1]
+            acquire = Done(-1,fill.end + 500)
+            w.s.context['layer_id'] = 21
+            mark = len(w.s.events)
+            gates = w.selected_delivery(0,parts,0,21,[acquire],staging_offset_bytes=2048)
+            self.assertEqual(len(gates),8)
+            for group, pair in enumerate(gates):
+                self.assertEqual(len(pair),2)
+                for gate in pair:
+                    if early and group % 2:
+                        self.assertEqual(gate.end,acquire.end)
+                    else:
+                        self.assertGreater(gate.end,acquire.end)
+            writes = [e for e in w.s.events[mark:]
+                      if e['op_name']=='attention.packed_kv_read_die.sram_write']
+            self.assertEqual(sum(e['bytes'] for e in writes), (4 if early else 8)*32*512*288)
+
     def test_packed_and_expanded_selection_versions(self):
         w = self.selection_fixture()
         parts = [dict(lane=i,rows=2) for i in range(16)]

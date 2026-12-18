@@ -808,11 +808,11 @@ cdef class NativeReservations:
         scheduler.count += len(links)+1
         return Done(scheduler.count-1,end)
 
-    def panels(self, w, card, group, op, tiles, decoded, weights_ready, plan, bint a_prefetch=False):
+    def panels(self, w, card, group, op, tiles, decoded, weights_ready, plan, bint a_prefetch=False, bint overlap=False, bint rotate=False):
         """Execute BF16 or expanded MXFP8 expert panels. Only immutable costs are shared across calls."""
         cdef Lane ram, vec, cube
         cdef Tick count=w.s.count, first=w.h['sram_first_ticks']
-        cdef Tick a_ready
+        cdef Tick a_ready, pending_write, pending_id
         cdef Tick a_free[2]
         cdef Tick chain[2]
         cdef Tick slot[2]
@@ -820,13 +820,15 @@ cdef class NativeReservations:
         cdef Tick slot_id[2]
         cdef Tick wake, b, used, used_id, ar, work, read, conv, write, taken, size
         cdef Tick bp, bb, br, bw, unpack, convert, ab, ticks, output, cast, write_ticks
-        cdef int i, j, bank, step, lane, core, col, width, start, slots=len(tiles)
+        cdef int i, j, bank, step, lane, core, col, width, start, phase, slots=len(tiles)
         cdef bint cached, keep
         cdef Tick hits=0, fills=0, hit_bytes=0, fill_bytes=0, saved=0
         cdef Tick weight_ready = (tiles[0][2] if weights_ready is None else weights_ready).end
         cdef Tick finish[2]
         if slots < 1 or slots > 2:
             raise ValueError('expected one or two live expert tiles')
+        if overlap and (slots != 1 or not a_prefetch):
+            raise ValueError("two output slots require a single prefetched tile")
         finish[0] = finish[1] = 0
         stats = w.s.stats
         columns, totals, ledger, reads, total_packed = plan
@@ -846,10 +848,12 @@ cdef class NativeReservations:
                     chain[i] = max(chain[i],completion(last))
                     count += 1
             a_ready = chain[0]
+            pending_write = pending_id = -1
+            phase = 0
             a_free[0] = a_free[1] = 0
             for col, width, panels, outputs in columns[lane]:
                 for step, (start,bp,bb,br,bw,unpack,convert,eligible,activations) in enumerate(panels):
-                    j = step % 2
+                    j = (phase + step) % 2
                     wake = max(weight_ready,slot[j])
                     keep = decoded is not None and eligible
                     if keep:
@@ -900,15 +904,27 @@ cdef class NativeReservations:
                                 chain[i] = self.service(vec if unit else ram,stats,chain[i],chain[i],ticks,size,work,4)
                                 count += 1
                     slot[j],slot_id[j] = used,used_id
+                if rotate:
+                    phase ^= len(panels) % 2
                 for i in range(slots):
                     size,read,output,cast,write_ticks,cast_workers = outputs[i]
                     if size:
                         chain[i] = self.service(ram,stats,chain[i],chain[i],read,size,0)
                         count += 1
                     taken = self.service(vec,stats,chain[i],chain[i],cast,0,output,2,cast_workers)
-                    chain[i] = self.service(ram,stats,taken,taken,write_ticks,2*output,0)
+                    write = self.service(ram,stats,taken,taken,write_ticks,2*output,0)
                     count += 2
-                    chain_id[i] = count-1
+                    if overlap:
+                        if pending_write > chain[i]:
+                            chain[i] = pending_write
+                            chain_id[i] = pending_id
+                        else:
+                            chain_id[i] = -1
+                        pending_write, pending_id = write, count-1
+                    else:
+                        chain[i], chain_id[i] = write, count-1
+            if overlap and pending_write > chain[0]:
+                chain[0], chain_id[0] = pending_write, pending_id
             if not self.defer_counters: ram.flush()
             if not self.defer_counters: vec.flush()
             if not self.defer_counters: cube.flush()

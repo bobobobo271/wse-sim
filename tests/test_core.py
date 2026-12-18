@@ -92,8 +92,9 @@ class ReservationTest(unittest.TestCase):
     def test_panel_paths_equal(self):
         from .test_attention_moe_overlap import make_workload
         from wse_sim.engine.scheduler import Done
-        def replay(capture):
-            w=make_workload(no_hbm=True,pe_model='ssm',expert_balanced_columns=True,
+        def replay(capture, overlap, rotate):
+            w=make_workload(no_hbm=True,pe_model='ssm',expert_overlap_cast=overlap,
+                            expert_rotate_panels=rotate,expert_balanced_columns=True,
                             expert_decoded_panels=True,expert_bf16_m16_tail=True,
                             routed_expert_fp8=dict(convert_elements=1024,convert_cycles=19),
                             nohbm_expert_down_m16_tail=True, target_expert_a_prefetch=True)
@@ -104,18 +105,55 @@ class ReservationTest(unittest.TestCase):
             w.up_panel_cache={0:dict(base=0,bytes=65536)}
             decoded={}
             results=[]
-            for rows in [(32,16),(9,),(32,32)]:
+            for rows in [(32,), (32,16), (9,), (32,32), (17,)]:
                 d=Done(-1,4000)
-                tiles=[(j,count,d) for j,count in enumerate(rows)]
+                tiles=[(j,count,Done(-1,4000+j*85000)) for j,count in enumerate(rows)]
                 for op in ('expert.gate','expert.up','expert.down'):
                     results.extend(w._panel_gemm(1,op,'fixture',tiles,decoded,weights_ready=d))
             s.native.publish()
             return [d.end for d in results],w.ledger,s.stats
-        a,b=replay(True),replay(False)
-        self.assertEqual(a[0],b[0])
-        self.assertEqual(a[1],b[1])
-        for k in set(a[2])|set(b[2]):
-            self.assertEqual(a[2][k],b[2][k],k)
+        for opts in ((False,False),(True,False),(False,True),(True,True)):
+            a,b=replay(True,*opts),replay(False,*opts)
+            self.assertEqual(a[0],b[0])
+            self.assertEqual(a[1],b[1])
+            for k in set(a[2])|set(b[2]):
+                self.assertEqual(a[2][k],b[2][k],k)
+
+    def test_columns_alternate_and_drain_before_bank_reuse(self):
+        from .test_attention_moe_overlap import make_workload
+        from wse_sim.engine.scheduler import Done
+
+        def replay(overlap, rotate):
+            w = make_workload(no_hbm=True, pe_model='ssm', target_expert_a_prefetch=True,
+                              expert_overlap_cast=overlap, expert_rotate_panels=rotate, expert_balanced_columns=True,
+                              routed_expert_fp8=dict(convert_elements=1024,convert_cycles=19))
+            s = w.s
+            s.context.update(expert_group=0, layer_id=20)
+            # Five N64 columns per lane, including a short K panel at the end.
+            ready = Done(-1, 4000)
+            end, = w._panel_gemm(0, 'expert.down', 'fixture', [(0,32,ready)])
+            rows = [e for e in s.events if (e['resource'] or '').startswith(CORE)]
+            cubes = [e for e in rows if e['resource'].endswith('PE 0/Cube')]
+            writes = [e for e in rows if e['op_name']=='expert.down.output_write']
+            self.assertEqual((len(cubes),len(writes)), (25,5))
+            for j, write in enumerate(writes):
+                self.assertGreaterEqual(write['start_tick'], cubes[j*5+4]['end_tick'])
+                self.assertGreaterEqual(end.end,write['end_tick'])
+                if j >= 2:
+                    self.assertGreaterEqual(cubes[j*5]['start_tick'],writes[j-2]['end_tick'])
+            self.assertEqual(w.panel_acc_leases[0,0,0].end,max(e['end_tick'] for e in writes))
+            return end.end,dict(w.ledger),sum(cubes[j*5]['start_tick'] < writes[j-1]['end_tick']
+                                              for j in range(1,5))
+
+        before, after = replay(False,False), replay(True,True)
+        # A write-overlap-only change cannot help if every first read
+        # still waits on the last K panel occupying the same input slot.
+        self.assertEqual(before, replay(True,False))
+        self.assertLess(replay(False,True)[0], before[0])
+        self.assertEqual(before[1],after[1])
+        self.assertEqual(before[2],0)
+        self.assertGreater(after[2],0)
+        self.assertLess(after[0],before[0])
 
     def test_queue(self):
         s=self.make()
