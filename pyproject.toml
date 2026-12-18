@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=68", "Cython>=3.1,<4"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "wse-sim"
+version = "0.1.0"
+description = "Discrete-event simulation of no-HBM EP64 decode"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = ["numpy>=1.26"]
+
+[tool.setuptools.packages.find]
+include = ["wse_sim*"]
+
+[tool.setuptools.package-data]
+wse_sim = ["data/*.json", "templates/*.html", "engine/*.pyx"]

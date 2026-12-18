@@ -1,0 +1,39 @@
+{
+  "migration": true,
+  "input_hashes": [
+    "2cfbc8dcf4fe1c497d7d65f21f86fbfcfee609e2ea47d1a4ac82e204933cd341",
+    "2e84f45cf1dac8c7fcbb200e96667d4b913275690668ed496f24c7747207a809"
+  ],
+  "passed": true,
+  "changed_summary_fields": [],
+  "ignored_summary_fields": [
+    "host_seconds",
+    "source_sha256"
+  ],
+  "manifest_match": true,
+  "placement_match": true,
+  "changed_trace_layers": [],
+  "reference_summary_sha256": "93cbcaea4b3663bb7b63d22fc98677f381403e422b64ce12f2eda3569d0c7744",
+  "candidate_summary_sha256": "f576f7049b2647ad49d38147b9f736eb7f496f2027490072c8fb231b07633fcc",
+  "reference_seconds": 591.6699470230378,
+  "candidate_seconds": 587.6261887999717,
+  "speedup": 1.0068815146433894,
+  "events": 210012261,
+  "model_ticks": 147780395,
+  "model_ms": 2.239096893939394,
+  "stages": 5,
+  "captured_rows": [
+    2483758,
+    2458475,
+    2678920,
+    2461176,
+    2487310
+  ],
+  "trace_sha256": [
+    "0712a29f43f1e2614d83790098a250350e242fabf3c8dc43b8f57aa581278d6a",
+    "2b0af1268336665d5219dc3c78423f261485d8046e004d927369a19f8d855ba5",
+    "9a36797277f2e6f7668e74399fb95ed3739e3ba05d0185b32bcdc8f352b24a95",
+    "7a9aed887d1448d12a8d6ce309873a951858ce782ac79c012dc6bb7441b05cdf",
+    "ef24520d826f55b44612a1a93aa94a89c5fca190315a67579f2dd20f64783844"
+  ]
+}

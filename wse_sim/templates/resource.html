@@ -1,0 +1,417 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>WSE-lite Decode · 四芯粒全互联 · 路由专家 FP8 · 无 HBM · 四 PE · SuperScalarModel 峰值与专家矩阵周期 · 硬件泳道</title>
+<style>
+:root{color-scheme:light;--ink:#15263b;--muted:#4c627c;--line:#d3deeb;--gutter:clamp(140px,26vw,246px)}
+*{box-sizing:border-box}
+body{margin:0;background:#f2f6fb;color:var(--ink);font:14px/1.5 system-ui,sans-serif}
+main{max-width:1500px;margin:auto;padding:20px clamp(10px,2.5vw,36px)}
+h1{font-size:clamp(21px,3vw,30px);margin:0}
+p{margin:7px 0;color:var(--muted)}
+a{color:#2056a0}
+section{background:white;border:1px solid var(--line);border-radius:10px;margin-top:14px;padding:12px}
+.controls,.legend{display:flex;flex-wrap:wrap;align-items:center;gap:6px 10px;margin-bottom:8px}
+button,select{font:inherit;color:var(--ink);border:1px solid #a9bad0;border-radius:5px;background:white;padding:4px 8px}
+button{cursor:pointer}
+button:hover{background:#eaf2fe}
+button:focus-visible{outline:2px solid #3063bd;outline-offset:-2px}
+.swatch{display:inline-block;width:12px;height:9px;margin-right:3px;border-radius:2px}
+#window{color:var(--muted);font-variant-numeric:tabular-nums}
+#viewer{border:1px solid var(--line);border-radius:6px;overflow:hidden}
+#heading{height:31px;background:#f2f7fe;border-bottom:1px solid var(--line);position:relative}
+#heading span{display:block;padding:5px 10px}
+#axis,#plot{display:block;position:absolute;left:var(--gutter);top:0}
+#plot{touch-action:pan-y;cursor:crosshair}
+#plot.dragging{cursor:grabbing}
+#frame{position:relative}
+#scroll{height:min(54vh,620px);min-height:160px;overflow:auto;background:#fff}
+#labels{position:relative}
+.label{position:absolute;display:flex;align-items:center;width:var(--gutter);height:26px;border:0;border-radius:0;padding-block:0;
+       font:inherit;text-align:left;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.label:nth-child(even){background:#f3f7fc}
+.label.group{font-weight:650}
+.label.leaf{cursor:default}
+.arrow{display:inline-block;width:19px;flex-shrink:0}
+#detail{background:#f7faff;border:1px solid var(--line);border-radius:6px;padding:8px 10px;margin-top:8px;
+        min-height:64px;white-space:pre-wrap;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
+footer{margin-top:13px}
+</style>
+<main>
+<h1>DeepSeek-V4.1-Flash-1017 · 四芯粒全互联 · 路由专家 FP8 · 无 HBM · 四 PE · SuperScalarModel 峰值与专家矩阵周期 · 硬件泳道</h1>
+<p id="scope"></p>
+<p>路由专家的矩阵单元（Cube）使用 FP8 × FP8 输入、FP32 累加。向量单元（Vec）展开 FP4 权重，并在门控激活后重新量化。每 32 个数共享一个缩放因子。</p>
+<p>展开 Card 0 → Interdie 查看跨芯粒传输。Die 0 to Die 3 表示两端进出口之间的单向链路。
+Die 0 IO R0 TX 表示芯粒 0 的核 0 发往本地进出口的通道，RX 为接收方向。核编号按芯粒从 0 开始。</p>
+<p><a href="front5_timeline.html">返回 64 卡阶段总览</a> · <a href="front5_resource_capture/manifest.json">硬件采集清单</a></p>
+<section aria-label="可展开的硬件泳道">
+<div class="controls">
+  <label>主干层 <select id="layer"></select></label>
+  <button id="zoomIn">放大</button><button id="zoomOut">缩小</button>
+  <button id="left" aria-label="向更早时间平移">←</button><button id="right" aria-label="向更晚时间平移">→</button>
+  <button id="fit">适应时间范围</button><button id="core0">定位 Core 0</button>
+  <label>专家操作 <select id="expert-op">
+  <option value="expert.gate.panel_accumulate">Gate 矩阵乘</option>
+  <option value="expert.up.panel_accumulate">Up 矩阵乘</option>
+  <option value="expert.down.panel_accumulate">Down 矩阵乘</option>
+  <option value="expert.gate.fp4_to_fp8">权重 FP4 → FP8</option>
+  <option value="expert.swiglu_mxfp8_pack">SwiGLU 后量化</option>
+  </select></label><button id="expert-jump" disabled>定位首个事件</button>
+  <span id="window" role="status"></span>
+</div>
+
+<div class="legend" id="legend"></div><p>每核四个处理单元（PE），采用SuperScalarModel 峰值与专家矩阵周期。展开 Core → PE 可查看矩阵和向量执行，CellReg 记录寄存器读写。FrontEnd 负责发射，TLSU.Load 和 TLSU.Store 记录共享加载与存储端口的发射，实际搬运计入 SRAM。向量复合算子按主要执行单元归类，发射与寄存器访问各按一个周期估算。</p>
+<details>
+  <summary>Card 0 · Engram 查表搬运批次</summary>
+  <div id="ssd-requests"></div>
+</details>
+<p>点击左侧三角展开资源。点击时间条看事件详情，拖动平移，⌘/Ctrl + 滚轮缩放。</p>
+<div id="viewer">
+  <div id="heading"><span>资源 / 时间（ms）</span><canvas id="axis" aria-hidden="true"></canvas></div>
+  <div id="frame">
+    <div id="scroll" aria-label="资源轨道"><div id="labels"></div></div>
+    <canvas id="plot" aria-label="资源服务时间和队列等待"></canvas>
+  </div>
+</div>
+<div id="detail" aria-live="polite">点击一个资源事件查看起止时间、等待和依赖。</div>
+</section>
+<footer><p>折叠轨道显示所属子轨道服务区间的并集。浅色条是所选事件就绪后到开始前的排队时间。跨 Die 和卡间传输条使用仿真记录的链路预约时间。</p></footer>
+</main>
+<script id="meta" type="application/json">__META__</script>
+__BLOBS__
+<script>
+const $ = id => document.getElementById(id);
+const meta = JSON.parse($('meta').textContent);
+
+const ssd = $('ssd-requests');
+for (const wave of meta.engram_hot_waves.length ? meta.engram_hot_waves : Object.values(meta.ssd_requests)) {
+  const row = document.createElement('p');
+  const request = meta.ssd_requests[wave.query_first];
+  const hits = wave.hot_rows === undefined ? '' : ' · SRAM 热行 ' + wave.hot_rows + ' · SSD 冷行 ' + wave.cold_rows;
+  const disk = request ? ' · ' + request.pages + ' 个冷页 · SSD ' + request.physical_bytes.toLocaleString() + ' B' +
+    ' · H2D ' + request.payload_bytes.toLocaleString() + ' B · SSD 完成 ' +
+    (request.ssd_end_tick / 66000000).toFixed(6) + ' ms · H2D 完成 ' +
+    (request.h2d_end_tick / 66000000).toFixed(6) + ' ms' : '';
+  row.textContent = '查询 ' + wave.query_first + '–' + (wave.query_first + 31) + hits + disk +
+    ' · SRAM 就绪 ' + (wave.sram_ready_tick / 66000000).toFixed(6) + ' ms';
+  ssd.append(row);
+}
+for (const request of meta.kv_restores) {
+  const row = document.createElement('p');
+  const first = request.history_row_first;
+  row.textContent = 'L' + request.issue_layer + ' 发起 · 历史行 ' + first + '–' +
+    (first + request.history_row_count - 1) + ' · ' + request.pages + ' 页 · SSD ' +
+    request.physical_bytes.toLocaleString() + ' B · H2D ' + request.payload_bytes.toLocaleString() +
+    ' B · 首个裸片 SRAM 就绪 ' + (request.sram_ready_tick / 66000000).toFixed(6) + ' ms';
+  $('kv-restores').append(row);
+}
+const scroll = $('scroll'), labels = $('labels'), plot = $('plot'), axis = $('axis');
+const format = (ticks, places = 6) => (ticks / 66000000).toFixed(places);
+const rowHeight = 26;
+const detailHint = '点击一个资源事件查看起止时间、等待和依赖。';
+const colors = {
+  Cube:'#245bb4', Vec:'#00826f', SRAM:'#a45f13', MEM:'#834c9d',
+  HBM:'#bf473c', 'HBM descriptor':'#986b28', NoC:'#377a89', Interdie:'#a44173', Interconnect:'#775194', Network:'#59677a'
+};
+const names = {'MEM':'MEM 写回', 'HBM descriptor':'HBM 命令槽'};
+Object.assign(colors, {SSD:'#bf473c', Gather:'#986b28', H2D:'#4566bb'});
+Object.assign(colors, {'Vec.FMA':'#00775f','Vec.INT':'#7057ba','Vec.LNEXP':'#be4c58',
+                    'CellReg':'#668192','TLSU.Load':'#bb7834','TLSU.Store':'#a16376','FrontEnd':'#465471'});
+const types = ['Cube','Vec.FMA','Vec.INT','Vec.LNEXP','CellReg','FrontEnd','TLSU.Load','TLSU.Store','SRAM','SSD','Gather','H2D','NoC','Interdie','Interconnect'];
+if (meta.paths.some(path => path.endsWith('/HBM descriptor'))) types.push('HBM descriptor');
+for (const type of types) {
+  const marker = document.createElement('span');
+  const swatch = document.createElement('i');
+  swatch.className = 'swatch';
+  swatch.style.background = colors[type];
+  marker.append(swatch, names[type] || type);
+  $('legend').append(marker);
+}
+$('scope').textContent = meta.isolated ?
+  '同配置独立第 0 层 · 64 卡参与，硬件明细采集 Card 0 及相关外部链路 · 以该层开始为零点' :
+  '64 卡参与 · 主干第 0–4 层的硬件明细采集 Card 0 及相关外部链路 · 时间零点为__ORIGIN__';
+for (let i = 0; i < meta.layer_events.length; i++) $('layer').add(new Option('第 ' + i + ' 层', i));
+let roots = [], rows = [], expanded = new Set(['Card 0','Card 0/Host']), selected = null, visibleHits = new Map();
+let lo = 0, hi = 1, minT = 0, maxT = 1, layer = 0, drag = null, requested = 0, frame = 0;
+const numeric = new Intl.Collator('en', {numeric:true});
+const order = ['Cube','Vec','SRAM','MEM','HBM descriptor'];
+
+function makeTree(events) {
+  const top = {children:new Map()};
+  for (const e of events) {
+    const path = meta.paths[e[0]].split('/').slice(1);
+    if (path[0] === 'Cards') path.shift();
+    let n = top;
+    for (const name of path) {
+      if (!n.children.has(name)) {
+        n.children.set(name, {name, path:n.path ? n.path + '/' + name : name, children:new Map(), events:[]});
+      }
+      n = n.children.get(name);
+    }
+    n.events.push(e);
+  }
+  function populate(node) {
+    node.children = [...node.children.values()].sort((a,b) => {
+      const ia = order.indexOf(a.name), ib = order.indexOf(b.name);
+      return ia >= 0 && ib >= 0 ? ia - ib : numeric.compare(a.name,b.name);
+    });
+    node.events?.sort((a,b) => a[1] - b[1] || a[5] - b[5]);
+    for (const child of node.children) populate(child);
+  }
+  populate(top);
+  return top.children;
+}
+function intervals(node) {
+  if (node.cache) return node.cache;
+  if (!node.children.length) return node.events;
+  const spans = [];
+  for (const n of node.children) for (const e of intervals(n)) spans.push(e);
+  spans.sort((a,b) => a[1]-b[1] || a[2]-b[2]);
+  const union = [];
+  for (const e of spans) {
+    const tail = union.at(-1);
+    if (tail && e[1] <= tail[2]) tail[2] = Math.max(tail[2], e[2]);
+    else union.push([null,e[1],e[2]]);
+  }
+  return node.cache = union;
+}
+function setRows() {
+  rows = [];
+  function visit(n, depth) {
+    rows.push({n,depth});
+    if (expanded.has(n.path)) for (const child of n.children) visit(child, depth+1);
+  }
+  for (const root of roots) visit(root, 0);
+  labels.replaceChildren();
+  labels.style.height = rows.length * rowHeight + 'px';
+  for (const [i,{n,depth}] of rows.entries()) {
+    const branch = n.children.length > 0;
+    const btn = document.createElement(branch ? 'button' : 'div');
+    btn.className = 'label ' + (branch ? 'group' : 'leaf');
+    btn.style.top = i * rowHeight + 'px';
+    btn.style.paddingLeft = 5 + 13 * depth + 'px';
+    btn.title = n.path;
+    const arrow = document.createElement('span');
+    arrow.className = 'arrow';
+    const open = expanded.has(n.path);
+    arrow.textContent = branch ? (open ? '▾' : '▸') : '';
+    const shownName = names[n.name] || n.name;
+    btn.append(arrow, shownName);
+    if (branch) {
+      btn.setAttribute('aria-expanded', open);
+      btn.onclick = () => {
+        if (open) expanded.delete(n.path); else expanded.add(n.path);
+        setRows();
+      };
+    }
+    labels.append(btn);
+  }
+  renderSoon();
+}
+async function loadLayer() {
+  const ticket = ++requested;
+  layer = +$('layer').value;
+  $('window').textContent = '正在读取第 ' + layer + ' 层…';
+  $('detail').textContent = detailHint;
+  selected = null;
+  $('expert-jump').disabled = true;
+  roots = [];
+  setRows();
+  try {
+    const packed = atob($('blob-' + layer).textContent);
+    const bytes = Uint8Array.from(packed,c=>c.charCodeAt(0));
+    const deflated = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'));
+    const reader = deflated.pipeThrough(new TextDecoderStream()).getReader();
+    const events = [];
+    let rest = '';
+    while (true) {
+      const {value,done} = await reader.read();
+      if (ticket !== requested) { await reader.cancel(); return; }
+      if (done) break;
+      const lines = (rest+value).split('\n');
+      rest = lines.pop();
+      for (const line of lines) if(line) events.push(JSON.parse(line));
+    }
+    if (rest) events.push(JSON.parse(rest));
+    if (events.length !== meta.layer_events[layer]) throw new Error('事件数校验失败');
+
+    roots = makeTree(events);
+    const first = new Map();
+    const targets = new Set(Array.from($('expert-op').options, opt => opt.value));
+    for (const e of events) {
+      const op = meta.ops[e[4]];
+      if (e[5] < 0 || !targets.has(op)) continue;
+      if (!first.has(op) || e[1] < first.get(op)[1]) first.set(op,e);
+    }
+    $('expert-jump').disabled = false;
+    $('expert-jump').onclick = () => {
+      const event = first.get($('expert-op').value);
+      if (!event) { $('detail').textContent = '本层未采集到所选事件。'; return; }
+      const [path,start,end,ready,op,id] = event;
+      const parts = meta.paths[path].split('/').slice(2);
+      for (let i=1;i<parts.length;i++) expanded.add(parts.slice(0,i).join('/'));
+      selected = event;
+      setRows();
+      const row = rows.findIndex(({n}) => n.path===parts.join('/'));
+      scroll.scrollTop = Math.max(0,row-3)*rowHeight;
+      const margin = Math.max(33000,(end-start)*3);
+      range(start-margin,2*margin+end-start);
+      $('detail').textContent = meta.paths[path]+' · '+meta.ops[op]+' · 事件 #'+id+
+        '\n开始 '+format(start)+' ms　完成 '+format(end)+' ms　服务 '+format(end-start)+
+        ' ms　排队 '+format(start-ready)+' ms';
+    };
+
+    minT = meta.min_tick[layer];
+    maxT = meta.max_tick[layer];
+    lo = minT;
+    hi = maxT;
+    scroll.scrollTop = 0;
+    setRows();
+  } catch (err) {
+    if (ticket === requested) $('window').textContent = '读取失败 · ' + err.message;
+  }
+}
+function canvas(element,width,height) {
+  const ratio = window.devicePixelRatio || 1;
+  element.style.width = width + 'px';
+  element.style.height = height + 'px';
+  if (element.width !== Math.round(width * ratio)) element.width = Math.round(width * ratio);
+  if (element.height !== Math.round(height * ratio)) element.height = Math.round(height * ratio);
+  const ctx = element.getContext('2d');
+  ctx.setTransform(ratio,0,0,ratio,0,0);
+  ctx.clearRect(0,0,width,height);
+  return ctx;
+}
+function trackColor(n) {
+  if (n.children.length) return '#7790ae';
+  if (colors[n.name]) return colors[n.name];
+  return colors[n.path.split('/').find(name=>colors[name])] || colors.Network;
+}
+function firstAt(events,tick) {
+  let a=0, b=events.length;
+  while(a<b) {
+    const mid=(a+b)>>1;
+    if(events[mid][2]<=tick) a=mid+1; else b=mid;
+  }
+  return a;
+}
+function draw() {
+  const gutter = parseFloat(getComputedStyle(plot).left);
+  const width = scroll.clientWidth - gutter, height = scroll.clientHeight;
+  if (width < 10 || height < 1) return;
+  const ctx = canvas(plot,width,height), time = canvas(axis,width,30);
+  visibleHits = new Map();
+  if (!rows.length) return;
+  const x = t => (t-lo)/(hi-lo)*width;
+  const steps = Math.max(2,Math.min(10,Math.floor(width/100)));
+  const places = Math.max(2,Math.ceil(-Math.log10((hi-lo)/66000000/steps))+1);
+  const scrollY = scroll.scrollTop;
+  const first = Math.floor(scrollY/rowHeight);
+  const last = Math.min(rows.length, Math.ceil((scrollY+height)/rowHeight));
+  for (let i=first;i<last;i++) {
+    ctx.fillStyle = i%2 ? '#f3f7fc' : '#ffffff';
+    ctx.fillRect(0,i*rowHeight-scrollY,width,rowHeight);
+  }
+  time.font = '12px system-ui';
+  for (let i=0;i<=steps;i++) {
+    const xx = Math.min(width-1, i*width/steps);
+    ctx.fillStyle = '#d9e3ef';
+    ctx.fillRect(xx,0,1,height);
+    time.fillStyle = '#405771';
+    time.textAlign = i===0 ? 'left' : i===steps ? 'right' : 'center';
+    time.fillText(format(lo+(hi-lo)*i/steps,places),xx,20);
+  }
+  for (let i=first;i<last;i++) {
+    const {n} = rows[i], y = i*rowHeight-scrollY+5;
+    const detail = !n.children.length;
+    const track = intervals(n);
+    const hits = [];
+    ctx.fillStyle = trackColor(n);
+    for (let j=firstAt(track,lo);j<track.length && track[j][1]<hi;j++) {
+      const e=track[j];
+      const a=Math.max(0,x(e[1])), b=Math.min(width,x(e[2]));
+      ctx.fillRect(a,y,Math.max(0.7,b-a),16);
+      if (detail) hits.push({a,b,e});
+    }
+    if (detail) visibleHits.set(i,hits);
+    if (detail && selected && n.events[0][0] === selected[0]) {
+      const [,start,end,ready] = selected;
+      const left = Math.max(0,x(ready)), right = Math.min(width,x(start));
+      ctx.fillStyle = '#f1c986';
+      if(right>left) ctx.fillRect(left,y+6,right-left,4);
+      ctx.strokeStyle = '#112943';
+      const a = Math.max(0,x(start)), b = Math.min(width,x(end));
+      if (b>a) ctx.strokeRect(a+0.5,y+0.5,Math.max(1,b-a),15);
+    }
+  }
+  $('window').textContent = format(lo,3)+' – '+format(hi,3)+' ms · '+meta.layer_events[layer].toLocaleString()+' 条事件';
+}
+function renderSoon() {
+  if (!frame) frame=requestAnimationFrame(()=>{frame=0;draw();});
+}
+function range(first,span) {
+  if (!rows.length) return;
+  span=Math.min(maxT-minT,Math.max(330,span));
+  lo=Math.max(minT,Math.min(maxT-span,first));
+  hi=lo+span;
+  renderSoon();
+}
+function zoom(multiplier,anchor=0.5) {
+  const span=(hi-lo)*multiplier;
+  range(lo+anchor*(hi-lo-span),span);
+}
+$('layer').onchange=loadLayer;
+$('fit').onclick=()=>range(minT,maxT-minT);
+$('zoomIn').onclick=()=>zoom(0.55);
+$('zoomOut').onclick=()=>zoom(1.8);
+$('left').onclick=()=>range(lo-(hi-lo)*0.4,hi-lo);
+$('right').onclick=()=>range(lo+(hi-lo)*0.4,hi-lo);
+$('core0').onclick=()=>{
+  if (!roots.length) return;
+  for(const path of ['Card 0','Card 0/Die 0','Card 0/Die 0/Core 0']) expanded.add(path);
+  setRows();
+  const row=rows.findIndex(({n})=>n.path==='Card 0/Die 0/Core 0');
+  if(row>=0) scroll.scrollTop=row*rowHeight;
+};
+scroll.addEventListener('scroll',renderSoon);
+plot.addEventListener('wheel',ev=>{
+  ev.preventDefault();
+  if(ev.ctrlKey || ev.metaKey) zoom(ev.deltaY<0?0.8:1.25,ev.offsetX/plot.clientWidth);
+  else scroll.scrollTop+=ev.deltaY;
+},{passive:false});
+plot.addEventListener('pointerdown',ev=>{
+  if (ev.button!==0) return;
+  drag={x:ev.clientX,lo,span:hi-lo,moved:false};
+  plot.setPointerCapture(ev.pointerId);
+});
+plot.addEventListener('pointermove',ev=>{
+  if (!drag || !drag.moved && Math.abs(ev.clientX-drag.x)<5) return;
+  drag.moved=true;
+  plot.classList.add('dragging');
+  range(drag.lo-(ev.clientX-drag.x)*drag.span/plot.clientWidth,drag.span);
+});
+plot.addEventListener('pointerup',ev=>{
+  const moved=drag?.moved;
+  drag=null;
+  plot.classList.remove('dragging');
+  if(moved) return;
+  const row=Math.floor((ev.offsetY+scroll.scrollTop)/rowHeight);
+  if(rows[row]?.n.children.length) { labels.children[row].click(); return; }
+  const hit=visibleHits.get(row)?.find(h=>ev.offsetX>=h.a && ev.offsetX<=Math.max(h.a+1,h.b));
+  if(!hit) return;
+  const [path,start,end,ready,op,id,bytes,flops,deps]=hit.e;
+  selected=hit.e;
+  $('detail').textContent=[
+    meta.paths[path]+' · '+meta.ops[op]+(id < 0 ? ' · 模型分片，整核事件 #'+Math.floor((-1-id)/4) : ' · 事件 #'+id),
+    '就绪 '+format(ready)+' ms　开始 '+format(start)+' ms　完成 '+format(end)+' ms',
+    '服务 '+format(end-start)+' ms　排队 '+format(start-ready)+' ms　'+bytes.toLocaleString()+
+    ' B　'+flops.toLocaleString()+(/\.(fp4_unpack_scale|fp4_to_fp8|swiglu_mxfp8_pack|kv_unpack_scale)$/.test(meta.ops[op]) ? ' 估算 Vec 操作　' : ' FLOPs　')+'依赖 '+(deps.length?deps.map(d=>'#'+d).join(', '):'无')
+  ].join('\n');
+  renderSoon();
+});
+plot.addEventListener('pointercancel',()=>{drag=null;plot.classList.remove('dragging');});
+new ResizeObserver(renderSoon).observe(scroll);
+loadLayer();
+</script>
+</html>
