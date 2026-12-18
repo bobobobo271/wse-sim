@@ -4,7 +4,7 @@ from math import ceil
 from wse_sim.engine.topology import router
 from .mapping import AUX, MAIN
 from wse_sim.engine.scheduler import split
-from .vector_cost import vector_workers
+from .vector_cost import vector_rate, vector_ticks, vector_workers
 
 
 TILE = 64
@@ -226,7 +226,7 @@ def tiled_index_scores(w, card, layer, rows, positions, prefix, query, weights, 
     assert 2*WINDOW*SCORE_BYTES <= region['valid_bytes']
     query_ready = distribute_query(w,card,layer,rows,query,weights)
     cube_rate = h['cube_flops_per_s_per_core']['bf16']*h['cube_efficiency']
-    vec_rate = h['vec_bytes_per_cycle']*h['core_hz']*h['vec_efficiency']
+    vec_rate = vector_rate(h)
     completed = []
     for core in MAIN:
         base = f'System/Cards/Card {card}/Die {core//34}/Core {core}'
@@ -267,8 +267,7 @@ def tiled_index_scores(w, card, layer, rows, positions, prefix, query, weights, 
                 # Two BF16 round trips and one final round plus widening. This
                 # is an estimated Vec cost using the resident conversion probe.
                 vec = s.event('index.score_head_reduce',base+'/Vec',[head_input],
-                              ticks=320+4*max(casts)+2*max(final_cast)
-                              +ceil(max(head_io,head_ops*4)*TICKS_PER_SECOND/vec_rate),
+                              ticks=vector_ticks(head_ops,vec_rate)+4*max(casts)+2*max(final_cast),
                               flops=head_ops,**scope)
                 slots[slot] = vec
                 completed.append(s.event('index.score_shard_write',base+'/MEM',[vec],

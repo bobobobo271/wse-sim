@@ -40,7 +40,7 @@ class PublicationTest(unittest.TestCase):
         self.assertEqual(re.findall(r'<script id="blob-(\d+)"', hw), list('01234'))
 
     def test_local_links(self):
-        pages = [ROOT / 'README.md', ROOT / 'calibration/README.md',
+        pages = [ROOT / 'README.md', ROOT / 'ARCHITECTURE.md', ROOT / 'calibration/README.md',
                  *RESULTS.glob('*.md'), *RESULTS.glob('*.html')]
         for page in pages:
             text = page.read_text()

@@ -13,10 +13,10 @@ def panel_plan(w, op, group, partition, k, rows, padded, scratch, cache_layout):
         row[1] += size
         row[2] += work
 
-    def vector(recipe, elements, work, traffic=0):
+    def vector(recipe, elements, work):
         if 'ssm_vector' in w.h:
             return max(vector_workers(w.h,recipe,elements))
-        return w._vec_ticks(work,traffic)
+        return w._vec_ticks(work)
 
     mem = w._memory_ticks
     first = w.h['sram_first_ticks']
@@ -66,7 +66,7 @@ def panel_plan(w, op, group, partition, k, rows, padded, scratch, cache_layout):
                             add('.m16_acc_write',0,first+mem(size),size)
                     activations.append((ab,first+mem(ab),work,w._cube_ticks(work,span//K_TILE,m,width),tail))
                 unpack = span*width if fp8 else 2*bb
-                cost = (max(w._fp8_cast_workers(unpack)) if fp8 else vector('expert',span*width,unpack,bp))
+                cost = (max(w._fp8_cast_workers(unpack)) if fp8 else vector('expert',span*width,unpack))
                 panels.append((start,bp,bb,mem(bp),mem(bb),unpack,cost,eligible,activations))
             local += width
             avoided += (k//K_TILE)*M_TILE*width*4*padded.count(M_TILE)

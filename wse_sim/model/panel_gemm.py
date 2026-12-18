@@ -2,7 +2,7 @@
 import math
 
 from .mapping import GROUPS, align, columns, expert_columns, packed
-from .vector_cost import vector_workers
+from .vector_cost import vector_rate, vector_ticks, vector_workers
 
 
 K_PANEL = 512
@@ -175,9 +175,8 @@ class PanelGemmMixin:
     def _memory_ticks(self, size):
         return (size*66_000_000_000 + self.h['sram_Bps_per_core']-1)//self.h['sram_Bps_per_core']
 
-    def _vec_ticks(self, elements, traffic=0):
-        rate = self.h['vec_bytes_per_cycle']*self.h['core_hz']*self.h['vec_efficiency']
-        return 320 + math.ceil(max(elements*4, traffic)*66e9/rate)
+    def _vec_ticks(self, elements):
+        return vector_ticks(elements, vector_rate(self.h))
 
     def _cube_ticks(self, work, instructions=1, m=None, width=None):
         if self.h.get('pe_model')=='ssm' and m:
@@ -375,7 +374,7 @@ class PanelGemmMixin:
                         else:
                             workers = vector_workers(self.h,'expert',span*width) if 'ssm_vector' in self.h else ()
                             conv = self._panel_event(card,core,op+'.fp4_unpack_scale','Vec',[br],
-                                                     max(workers) if workers else self._vec_ticks(unpack_work,bp),
+                                                     max(workers) if workers else self._vec_ticks(unpack_work),
                                                      flops=unpack_work,vec_worker_ticks=workers,**meta)
                     else:
                         conv = self._panel_event(card,core,op+'.cached_panel_read','SRAM',

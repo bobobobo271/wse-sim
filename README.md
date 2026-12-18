@@ -41,6 +41,8 @@ python -m wse_sim --help
 
 ## 代码与假设
 
+[仿真框架阅读指南](ARCHITECTURE.md) 按一次解码的执行顺序介绍文件分工、方法继承关系和硬件事件计时。
+
 | 位置 | 负责的内容 |
 |---|---|
 | [配置](wse_sim/config.py) · [输入数据](wse_sim/data/) | 加载模型、部署参数和校准样本，检查 Engram 地址与热行清单 |

@@ -1,5 +1,20 @@
 """SSM-calibrated resident Vector tiles, with conservative whole-core admission."""
 from functools import lru_cache
+from math import ceil
+
+
+def vector_rate(h):
+    """Aggregate FP32-equivalent bytes/s of arithmetic, independent of SRAM."""
+    return h.get('vec_bytes_per_cycle', 256) * h['core_hz'] * h['vec_efficiency']
+
+
+def vector_ticks(operations, rate):
+    """Uncalibrated Vec service, mirrored by NativeReservations.stage.
+
+    One lane operation counts as four FP32-equivalent bytes regardless of
+    operand count. SRAM services and register issue are booked separately.
+    """
+    return 320 + ceil(operations * 4 * 66e9 / rate)
 
 
 @lru_cache(maxsize=128)

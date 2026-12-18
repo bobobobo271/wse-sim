@@ -549,7 +549,9 @@ cdef class NativeReservations:
                 dt = 640*launches+<Tick>ceil(f*66e9/rate)
             else:
                 unit = vec
-                dt = 320+<Tick>ceil(max(n,f*4)*66e9/rate)
+                # Mirror vector_cost.vector_ticks. The RAM service below
+                # already charges the entire input, including both operands.
+                dt = 320+<Tick>ceil(f*4*66e9/rate)
             t = self.service(ram,stats,ready,ready,first+<Tick>ceil(n*66e9/bw),n,0)
             t = self.service(unit,stats,t,t,max(<Tick>1,dt),0,f,kind,
                              calibrated[i] if self.pe_mode and calibrated is not None else None)

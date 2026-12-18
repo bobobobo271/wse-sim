@@ -98,7 +98,9 @@ class Pipeline(unittest.TestCase):
         for e in captured.s.events:
             if e['op_name'] == 'probe.read':
                 pad = e['padded_columns']
-                self.assertEqual(e['bytes'], 5120 * pad * 2 + 32 * 5120 * 2 + 32 * pad * 4)
+                self.assertEqual(e['bytes'], 5120 * pad * 2 + 32 * 5120 * 2)
+            elif e['op_name'] == 'probe.writeback':
+                self.assertEqual(e['bytes'], (5120 // 128) * 32 * e['padded_columns'] * 4)
 
     def test_shared_scratch_across_gate_up_and_tail(self):
         w = workload(capture=True)

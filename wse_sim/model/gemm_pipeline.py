@@ -9,6 +9,7 @@ This is a scheduling/data-layout model, not an ISA execution backend.
 import math
 from .mapping import GROUPS, align, columns, packed
 from .pipeline import bank_layout
+from .vector_cost import vector_rate, vector_ticks
 from wse_sim.engine.scheduler import Done
 
 
@@ -39,7 +40,7 @@ class GemmPipelineMixin:
         costs = (h['sram_first_ticks'] + math.ceil(traffic * 66e9 / h['sram_Bps_per_core']),
                  640 + math.ceil(flops * 66e9 / (h['cube_flops_per_s_per_core'][dtype] * h['cube_efficiency']))
                  if unit == 'Cube' else
-                 320 + math.ceil(max(traffic, flops * 4) * 66e9 / (h.get('vec_bytes_per_cycle',256) * h['core_hz'] * h['vec_efficiency'])),
+                 vector_ticks(flops, vector_rate(h)),
                  40 + math.ceil(written * 66e9 / h['sram_Bps_per_core']))
         row = self.ledger[name]
         row['FLOPs'] += flops; row['logical_bytes'] += traffic; row['calls'] += 1
@@ -123,7 +124,7 @@ class GemmPipelineMixin:
                 meta = dict(common, n_column_offset=start, valid_columns=valid, padded_columns=pad,
                             n_chunk=index, weight_buffer=index % 2, partial_bytes=kt * 32 * pad * 4)
                 compute = self._gemm_service(card, core, name, ready, 2 * 32 * kp * pad,
-                    2 * k * pad + 32 * kp * 2 + m * pad * 4,
+                    2 * k * pad + 32 * kp * 2,
                     unit='Cube', dtype=self.h['fp4_compute_dtype'], written=kt * 32 * pad * 4,
                     shape=[m, k, valid], **meta)
                 pool['weights'][index % 2] = compute

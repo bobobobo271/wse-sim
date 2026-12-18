@@ -16,7 +16,7 @@ from .mhc_normalization import MHC_CORES, coefficient_row_offset, normalize_coef
 from .compression_projection import COMPRESSION_DIE_CORES, compression_split_enabled
 from .network import hbm_router
 from .pipeline import bank_layout, route_ready_groups
-from .vector_cost import vector_workers
+from .vector_cost import vector_rate, vector_ticks, vector_workers
 from .core import vector_kind
 from .ssm_ops import swiglu_workers
 from .attention_reductions import (column_projection_layers, die_projection_groups,
@@ -334,7 +334,9 @@ class Workload:
         if unit=='Cube':
             peak = (self.h['cube_flops_per_s_per_core'][dtype] if cube_flops_per_cycle is None
                     else cube_flops_per_cycle*self.h['core_hz'])
-            cube_rate = peak*self.h['cube_efficiency']
+            rate = peak*self.h['cube_efficiency']
+        else:
+            rate = vector_rate(self.h)
         trace = s.tracing_card(card)
         fused = None
         if (unit=='Vec' and name in ('expert.swiglu','shared.swiglu')
@@ -363,7 +365,6 @@ class Workload:
                 if calibrated is None:
                     calibrated = tuple((tuple if s.pe_mode else max)(vector_workers(self.h,'kv',*fmt)) for fmt in signature)
                     self.kv_worker_costs[signature] = calibrated
-            rate = cube_rate if unit=='Cube' else self.h.get('vec_bytes_per_cycle',256)*self.h['core_hz']*self.h['vec_efficiency']
             return s.native.stage(s,card,cores,parts,deps,self.ledger[name],unit=='Cube',rate,cube_launches,outputs,output_bytes,calibrated,vector_kind(name) if s.pe_mode else 1)
         flops=sum(f for f,n in parts);traffic=sum(n for f,n in parts)
         self.ledger[name]['FLOPs']+=flops;self.ledger[name]['logical_bytes']+=traffic;self.ledger[name]['calls']+=1
@@ -372,7 +373,7 @@ class Workload:
             if not f and not n:continue
             key=f'System/Cards/Card {card}/Die {c//34}/Core {c}'
             read_ticks=self.h['sram_first_ticks']+math.ceil(n*66e9/self.h['sram_Bps_per_core'])
-            ct=640*cube_launches+math.ceil(f*66e9/cube_rate) if unit=='Cube' else 320+math.ceil(max(n,f*4)*66e9/(self.h.get('vec_bytes_per_cycle',256)*self.h['core_hz']*self.h['vec_efficiency']))
+            ct=640*cube_launches+math.ceil(f*66e9/rate) if unit=='Cube' else vector_ticks(f,rate)
             workers=fused[i] if fused is not None else ()
             if workers:
                 ct=max(workers)
@@ -530,8 +531,9 @@ class Workload:
                 local_k=shard['k_range'][1] if split_k else k
                 local_padded_k=math.ceil(local_k/128)*128
                 f=2*(mt*32)*local_padded_k*width
-                # Fixed M tiles reuse resident backing but refill local tile operands.
-                traffic=mt*(shard['bytes']+32*local_padded_k*2)+m*width*4
+                # Y = XW has no input C. The FP32 write and K reduction
+                # below have separate SRAM events and dependencies.
+                traffic=mt*(shard['bytes']+32*local_padded_k*2)
                 parts.append((f,traffic));converted.append((mt*local_k*width*4,mt*(shard['bytes']+local_k*width*2)))
                 reductions.append((max(0,local_padded_k//128-1)*mt*32*width,mt*32*width*8))
             plan = mt,kp,split_k,parts,converted,reductions,valid_rows
