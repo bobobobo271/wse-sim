@@ -64,6 +64,19 @@ NoHBMWorkload                 storage.py
 | 片上容量、主机读、跨卡通信如何计费 | [storage.py](wse_sim/model/storage.py) 管片上静态存储器（SRAM）放置和主机请求，[ssd.json](wse_sim/data/ssd.json) 描述固态硬盘（SSD）服务假设。[network.py](wse_sim/model/network.py) 和 [topology.py](wse_sim/engine/topology.py) 定义路径，[dataflow.py](wse_sim/model/dataflow.py) 和 [peer_return.py](wse_sim/model/peer_return.py) 管派发、回传和接收。 |
 | 校准数据怎样进入仿真 | [calibration/](calibration/README.md) 保存独立对照实验。[ssm_ops.py](wse_sim/model/ssm_ops.py) 等模块使用算子成本。完整解码由事件引擎推进，校准范围以具体算子和形状为准。 |
 
+## 怎样核对 DeepInfer 的精度配置
+
+[默认配置](wse_sim/data/profile.json)打开 `deepinfer_precision`，参照 DeepInfer 提交 `7008148` 和模型版本 `08c8657`。这里的精度指权重、激活、累加结果和通信数据的格式。仿真器据此选择计算吞吐、安排格式转换、统计读写及传输字节。它不计算具体的浮点值，接受率仍按 75% 设定。
+
+| 路径 | 计算和存储方式 |
+|---|---|
+| [注意力输出投影](https://github.com/deepseek-ai/DeepInfer/blob/700814822b63fd04b73146b7deb346380cd90351/deepinfer/model_executor/models/v4_modules/attn.py#L205-L243) | 上下文按每 32 个值共享 1 字节缩放因子的 8 位浮点格式（MXFP8）量化。第一段投影 `wo_a` 用 FP32 累加，归约后直接量化，第二段 `wo_b` 读取量化结果。每行 4,096 个值含缩放共 4,224 字节。 |
+| 路由、键值压缩和输出头 | 路由器和压缩投影用 BF16（16 位浮点）权重。主干和草稿词表投影用 BF16 乘法，输出 FP32 分数，草稿的 Markov 修正还要读取这份分数。 |
+| [混合专家分发与合并](https://github.com/deepseek-ai/DeepInfer/blob/700814822b63fd04b73146b7deb346380cd90351/deepinfer/model_executor/models/v4_modules/mlp.py#L409-L513) | 主干和草稿都在源端量化后分发，每行 5,280 字节。路由专家的 FP4 权重展开为 FP8，门控激活读取两份 BF16 结果，再量化给下投影。按合并接口的 BF16 输入建模跨卡返回，每行 10,240 字节。 |
+| 注意力与索引 | 键值缓存按紧凑格式存储。WSE 展开后用 BF16 计算注意力，索引查询计入 FP4 量化，扫描按各自的执行路径计费。 |
+
+存储容量按运行时布局核算。矩阵用 [specs()](wse_sim/model/workload.py) 枚举，词嵌入、归一化等参数由同一文件中的 `TEXT_PARAMETERS` 逐项分配。运行时会展开缩放因子，另存一份拼接的草稿键值投影，还要按页对齐各核分片。[精度测试](tests/test_precision.py) 单独核对检查点原始字节数和运行时读写。对照实验若要恢复跨机压缩返回，只需同时打开 `nohbm_return_mxfp8` 和 `nohbm_return_mxfp8_shards`，保留其余配置。
+
 ## 怎样核对矩阵和向量的计费
 
 [Workload.gemm()](wse_sim/model/workload.py) 的普通矩阵乘法计算 `Y = XW`。每个输出分片按行块读取激活和权重，单独写回 FP32 结果。后续 `k_reduce` 按自己的输入和输出预约 SRAM。举例来说，单核 M=32、K=256、N=64、两输入均为 BF16 时，Cube 读 16 KiB 激活和 32 KiB 权重，写 8 KiB 结果。显式分块流水会单独写出各个 K 分块的部分和。

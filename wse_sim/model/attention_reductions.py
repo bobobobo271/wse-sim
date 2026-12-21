@@ -275,8 +275,16 @@ def die_output_reduction(w, card, layer, rows, parts, owners, meta):
 
 
 @lru_cache(maxsize=32)
-def _projection_multicast(sources, workers, rows):
-    return tuple((core,dest,rows*width*2) for core,width in sources for dest in workers)
+def _projection_bytes(rows,width,packed):
+    if packed:
+        assert width%32==0
+        return rows*(width+width//32)
+    return rows*width*2
+
+
+@lru_cache(maxsize=32)
+def _projection_multicast(sources, workers, rows, packed=False):
+    return tuple((core,dest,_projection_bytes(rows,width,packed)) for core,width in sources for dest in workers)
 
 
 def column_sharded_output_projection(w, card, layer, rows, group_outputs):
@@ -289,8 +297,9 @@ def column_sharded_output_projection(w, card, layer, rows, group_outputs):
     workers = tuple(core for core,_ in shards)
     sources = tuple((shard['core'],sum(valid for _,valid,_ in shard['columns']))
                     for g in range(len(GROUPS)) for shard in w.weights[f'{layer}.wo_a.{g}']['shards'])
-    moves = _projection_multicast(sources,workers,rows)
-    input_bytes = rows*8192*2
+    packed = w.h.get('deepinfer_precision',False)
+    moves = _projection_multicast(sources,workers,rows,packed)
+    input_bytes = _projection_bytes(rows,8192,packed)
     assert input_bytes <= fields['projection_input_bf16']['bytes']
     assert sum(size for _,_,size in moves) == input_bytes*len(workers)
     shared = w.backing.copy(
@@ -316,7 +325,8 @@ def sharded_output_projection(w, card, layer, rows, group_outputs):
         parts = []
         fields = w.attention_layout['fields']
         field = fields['projection_input_bf16']
-        input_bytes = rows*2048*2
+        packed = w.h.get('deepinfer_precision',False)
+        input_bytes = _projection_bytes(rows,2048,packed)
         # The other group's Wo_a may still read the bottom of its buffer.
         assert rows*4096*2+input_bytes <= field['bytes']
         offset = (w.s.context['attention_buffer_bank']*w.attention_layout['bank_stride_bytes']
@@ -326,7 +336,7 @@ def sharded_output_projection(w, card, layer, rows, group_outputs):
             moves = []
             for group in (2*die,2*die+1):
                 for shard in w.weights[f'{layer}.wo_a.{group}']['shards']:
-                    size = rows*2*sum(n for _,n,_ in shard['columns'])
+                    size = _projection_bytes(rows,sum(n for _,n,_ in shard['columns']),packed)
                     if size:
                         moves.extend((shard['core'],core,size) for core in workers)
             assert sum(n for _,_,n in moves)==len(workers)*input_bytes

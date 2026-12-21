@@ -13,6 +13,7 @@ from .mapping import AUX, GROUPS, MAIN, align
 from .network import CARDS_PER_SERVER
 from .selected_kv_cache import SELECTED_ROWS, SelectedKVCache
 from .return_inbox import ReturnInbox
+from .workload import TEXT_PARAMETERS
 
 CARD_SRAM = 22_000_000_000
 CARD_SRAM_RATE = 220_000_000_000_000
@@ -121,6 +122,22 @@ def plan_dense_staging(tensors, per_core, capacity):
                     limits[core] = stage
                 break
             stage = needed
+    return limits
+
+
+def final_stage_limits(tensors, per_core, capacity, scratch):
+    positions = {c:align(per_core[c]['total'])+n for c,n in scratch.items()}
+    limits = dict.fromkeys(scratch,0)
+    for _,spec in tensors:
+        for shard in spec['shards']:
+            core, size = shard['core'], shard['bytes']
+            if core not in positions:
+                continue
+            if positions[core]+align(size) <= capacity:
+                positions[core] += align(size)
+            else:
+                limits[core] = max(limits[core],size)
+    assert all(0 < size <= scratch[c] for c,size in limits.items())
     return limits
 
 
@@ -342,8 +359,9 @@ class SramBacking:
             size = sources[0][1]
             if 'append_claim_id' not in meta:
                 assert self.s.context['layer_id'] in (40,41,42)
-                assert size == meta['input_rows']*BF16_HIDDEN_ROW
-                address = offset + meta['input_row_offset']*BF16_HIDDEN_ROW
+                stride = MXFP8_HIDDEN_ROW if meta.get('source_tensor')=='owner_mxfp8_spool' else BF16_HIDDEN_ROW
+                assert size == meta['input_rows']*stride
+                address = offset + meta['input_row_offset']*stride
                 assert address+size <= offset+capacity
                 meta['inbox_offset_bytes'] = address
             version = (self.s.context['iteration_id'], self.s.context['layer_id'], card, slot)
@@ -720,7 +738,8 @@ class NoHBMWorkload(AttentionMoEOverlapWorkload):
                 size = rows * MXFP8_HIDDEN_ROW
                 if slot < 3 and self.h.get('nohbm_full_step'):
                     draft_rows = max(int(totals[:, slot].max()) for totals in draft_routes)
-                    size = max(size, draft_rows * BF16_HIDDEN_ROW)
+                    draft_stride = MXFP8_HIDDEN_ROW if self.h.get('deepinfer_precision') else BF16_HIDDEN_ROW
+                    size = max(size, draft_rows * draft_stride)
                 core = GROUPS[slot][0]
                 offset = reserve(core, f'routed_expert_{slot}_inbox', size, 'sram_backing')
                 backing.expert_inboxes[slot] = (core, offset, size)
@@ -830,6 +849,11 @@ class NoHBMWorkload(AttentionMoEOverlapWorkload):
             weight_stage_limits = plan_dense_staging(tensors,cores,cap)
             scratch = (layer_scratch(tensors,cores,cap,weight_stage_limits)
                        if self.h.get('layer_weight_reuse') else {})
+            if scratch:
+                # Growing the contiguous layer block may displace a larger
+                # individual shard. Recheck the final first-fit layout before
+                # splitting this same block into input and extension regions.
+                weight_stage_limits = final_stage_limits(tensors,cores,cap,scratch)
             for core, size in weight_stage_limits.items():
                 if size > weight_stage:
                     raise ValueError(f'Core {core} needs {size} B of weight staging, exceeds {weight_stage}')
@@ -878,17 +902,23 @@ class NoHBMWorkload(AttentionMoEOverlapWorkload):
         # explicitly executed matrices, such as embedding and scalar tensors.
         extra = max(0, memory['dense_backing'] - listed_bytes)
         gap = extra
-        for row in sorted(cores, key=lambda row: row['total']):
-            core = row['core']
-            available = (cap - align(row['total'])) // 4096 * 4096
-            size = min(extra, available)
-            if size:
-                reserve(core, 'remaining_dense_budget', size, 'resident_dense_budget')
-                extra -= size
-            if not extra:
-                break
-        if extra:
-            raise ValueError('SRAM placement cannot cover the full dense budget')
+        parameters = {'remaining_dense_budget': extra}
+        if self.h.get('deepinfer_precision'):
+            parameters = TEXT_PARAMETERS
+            assert extra == sum(parameters.values())
+            memory['non_matrix_parameters'] = dict(parameters)
+        for tensor,remaining in parameters.items():
+            for row in sorted(cores, key=lambda row: row['total']):
+                core = row['core']
+                available = (cap - align(row['total'])) // PAGE * PAGE
+                size = min(remaining, available)
+                if size:
+                    reserve(core, tensor, size, 'resident_dense_budget')
+                    remaining -= size
+                if not remaining:
+                    break
+            if remaining:
+                raise ValueError(f'SRAM placement cannot cover {tensor}')
         used = sum(row['total'] for row in cores)
         assert used <= CARD_SRAM
         memory.update(per_card_sram_bytes=used, per_card_hbm_bytes=0, engram_hbm=0,

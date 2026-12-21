@@ -1,7 +1,7 @@
 {
-  "migration": true,
+  "migration": false,
   "input_hashes": [
-    "2cfbc8dcf4fe1c497d7d65f21f86fbfcfee609e2ea47d1a4ac82e204933cd341",
+    "2e84f45cf1dac8c7fcbb200e96667d4b913275690668ed496f24c7747207a809",
     "2e84f45cf1dac8c7fcbb200e96667d4b913275690668ed496f24c7747207a809"
   ],
   "passed": true,
@@ -13,27 +13,27 @@
   "manifest_match": true,
   "placement_match": true,
   "changed_trace_layers": [],
-  "reference_summary_sha256": "93cbcaea4b3663bb7b63d22fc98677f381403e422b64ce12f2eda3569d0c7744",
-  "candidate_summary_sha256": "f576f7049b2647ad49d38147b9f736eb7f496f2027490072c8fb231b07633fcc",
-  "reference_seconds": 591.6699470230378,
-  "candidate_seconds": 587.6261887999717,
-  "speedup": 1.0068815146433894,
-  "events": 210012261,
-  "model_ticks": 147780395,
-  "model_ms": 2.239096893939394,
+  "reference_summary_sha256": "25d291faf902da1e6390e37b1cac480887ed3f191e3e2d08799c7cc476015b68",
+  "candidate_summary_sha256": "2501f0be1092614924228301f006c3e8b9423fd96dd441e6f8a55b843f800ca8",
+  "reference_seconds": 513.952098110225,
+  "candidate_seconds": 555.6401555072516,
+  "speedup": 0.9249729218022967,
+  "events": 197053873,
+  "model_ticks": 147555724,
+  "model_ms": 2.235692787878788,
   "stages": 5,
   "captured_rows": [
-    2483758,
-    2458475,
-    2678920,
-    2461176,
-    2487310
+    2346649,
+    2290704,
+    2511855,
+    2295367,
+    2321418
   ],
   "trace_sha256": [
-    "0712a29f43f1e2614d83790098a250350e242fabf3c8dc43b8f57aa581278d6a",
-    "2b0af1268336665d5219dc3c78423f261485d8046e004d927369a19f8d855ba5",
-    "9a36797277f2e6f7668e74399fb95ed3739e3ba05d0185b32bcdc8f352b24a95",
-    "7a9aed887d1448d12a8d6ce309873a951858ce782ac79c012dc6bb7441b05cdf",
-    "ef24520d826f55b44612a1a93aa94a89c5fca190315a67579f2dd20f64783844"
+    "e83fb2a6cf8ee27b686850c2fb9b16320ce267e4643e08fb5489be4d1ffb4bf7",
+    "6c4c371f9663c0745e3225c8c95938ef7bd24f604966d0ce3ef711b88c41c4d9",
+    "ddbdf4534876e83289f66601d3ccb7ad2e69076c82c9b66c4dc5eaaaa7985f1f",
+    "34b7b3dcd3334eae852db18e80566bbeedd22bb2ca8a4b34a150afa69a787ce7",
+    "88cc861c4c2996858f0361cf7fffafdbce6b023bfc55df1c2e1743f2f415f1bf"
   ]
 }

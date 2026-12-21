@@ -4,19 +4,21 @@
 
 [完整一步对比](results/index.html) · [前五层硬件泳道](results/resource_timeline.html) · [64 卡阶段泳道](results/front5_timeline.html) · [单核算子校准](results/ssm_calibration.html)
 
-下载仓库后，用支持 `DecompressionStream` 的浏览器直接打开 HTML。硬件泳道约 29 MiB，包含第 0 卡及关联外部链路的 12,570,748 条事件。选中主干层，按 Die → Core → PE 展开即可查看矩阵、向量和访存的先后关系。
+下载仓库后，用支持 `DecompressionStream` 的浏览器直接打开 HTML。硬件泳道约 27 MiB，包含第 0 卡及关联外部链路的 11,762,054 条事件。选中主干层，按 Die → Core → PE 展开即可查看矩阵、向量和访存的先后关系。
 
 ## 基准与时间范围
 
 | 场景 | 模型时间 | 计时范围 |
 |---|---:|---|
-| 完整一步 | 22.385791 ms | 3 层草稿、40 层主干、输出投影、采样、状态更新，直到全部服务结束 |
-| 完整一步中的前五层 | 2.312080 ms | 从首卡可进入主干第 0 层到末卡完成第 4 层，保留跨层重叠 |
-| 单独执行前五层 | 2.239097 ms | 从初始化后的常驻状态开始，跳过草稿，关闭后续层专用预取 |
+| 完整一步 | 22.345495 ms | 3 层草稿、40 层主干、输出投影、采样、状态更新，直到全部服务结束 |
+| 完整一步中的前五层 | 2.283181 ms | 从首卡可进入主干第 0 层到末卡完成第 4 层，保留跨层重叠 |
+| 单独执行前五层 | 2.235693 ms | 从初始化后的常驻状态开始，跳过草稿，关闭后续层专用预取 |
 
-前两行来自提交 `d7f4699` 的[原始记录](results/summary.json)，当次在 910B1 上耗时约 63 分钟。第三行用于核对重构前后的调度。两种五层运行的初始状态不同，比较版本时应当使用同一模式。
+前两行来自[同一次完整仿真](results/summary.json)，在 910B1 上耗时约 58 分钟。第三行是[单独执行前五层的复跑结果](results/front5_regression.json)。两种运行的初始状态不同，比较版本时应当使用同一模式。
 
 [DeepInfer 的 950DT 曲线](https://github.com/deepseek-ai/DeepInfer/blob/700814822b63fd04b73146b7deb346380cd90351/doc/images/decode_pareto_ascend.png)在每卡 64 个请求处约为 131.13 token/s/用户。按每步平均输出 3.25 个 token 反推约 24.784 ms。曲线反映预热后的稳态吞吐，本文的 WSE 数据来自无预热的单步仿真。[读图数据](wse_sim/data/950dt_digitized.json)和[对比方法](results/comparison.zh.md)列出换算依据。
+
+当前版本按 [DeepInfer 的精度配置](ARCHITECTURE.md) 计算权重、激活和传输字节。默认用 16 位浮点数（BF16）回传专家输出，每卡占用 20.758 GB 片上存储。固定其余配置，仅改用跨机压缩返回时，整步为 22.348525 ms。[三组对照数据](results/delta.json)和[权重统计](results/checkpoint.json)可供核查。
 
 ## 在仿真服务器上运行
 
@@ -69,7 +71,7 @@ python -m pip wheel --no-deps . --wheel-dir dist
 
 对比命令需要两份同模式的原始运行。工具检查摘要、放置清单、采集清单以及逐层解压后的事件指纹，排除宿主耗时和源码指纹。只有从 `d7f4699` 迁移时才加 `--from-d7f4699`，以核验旧输入指纹并对齐更名的字段。测试中保留了独立端口夹具，用于验证共享资源竞争。安装包仅包含 `wse_sim`、数据和模板。
 
-[历史摘要](results/summary.json)保留生成时的源码路径、旧端口描述和统计字段，便于对照[采集清单](results/manifest.json)的校验值。实际存储以 `hardware.no_hbm`、`memory.per_card_hbm_bytes`、`no_hbm` 和[整步检查](results/verification.json)为准。新运行已去掉旧版摘要中重复的 HBM 连接描述。
+[整步检查](results/verification.json)、[采集清单](results/manifest.json)和[泳道核对](results/lane_audit.json)都记录了同一份摘要的校验值。完整仿真启动后，`model/workload.py` 为旧测试补上了精度开关的默认值。发布配置显式打开了这个开关，修改前后独立五层的事件指纹一致。
 
 可选的 `node tools/pack_timeline.mjs outputs/full/resource_timeline.html outputs/full/compact.html` 使用 Node.js 20 以上版本逐层压缩原始硬件图并核对解码结果。发布页和原始事件不进入安装包。
 

@@ -1,9 +1,9 @@
 {
   "wse_lite": {
-    "step_ms": 22.385791045454546,
-    "tokens_s_user": 145.18137837527593,
-    "tokens_s_card": 9291.60821601766,
-    "host_seconds": 3791.461461664876,
+    "step_ms": 22.34549493939394,
+    "tokens_s_user": 145.44318704126889,
+    "tokens_s_card": 9308.363970641209,
+    "host_seconds": 3498.813368951902,
     "mode": "cold discrete-event simulation"
   },
   "deepinfer_950dt": {
@@ -12,16 +12,16 @@
     "tokens_s_card": 8373.831775700935,
     "mode": "official figure digitized"
   },
-  "step_ms_gap": -2.3983816164159606,
-  "step_latency_ratio": 0.9032293048819104,
-  "user_tps_behind_percent": -10.713856890498196,
-  "card_tps_behind_percent": -10.960053472532305,
-  "950dt_over_wse_card_tps": 0.9012252325991766,
-  "draft_all_cards_done_ms": 2.499449015151515,
-  "target_first_card_ready_ms": 2.402056606060606,
-  "target_layer39_all_cards_done_ms": 21.322628454545455,
-  "final_drain_after_layer39_last_card_ms": 1.0631625909090907,
-  "front5_envelope_ms": 2.3120801818181818,
+  "step_ms_gap": -2.438677722476566,
+  "step_latency_ratio": 0.9016034242600166,
+  "user_tps_behind_percent": -10.913509542262624,
+  "card_tps_behind_percent": -11.160150095826914,
+  "950dt_over_wse_card_tps": 0.8996029594579875,
+  "draft_all_cards_done_ms": 2.117049287878788,
+  "target_first_card_ready_ms": 2.048705378787879,
+  "target_layer39_all_cards_done_ms": 21.027793393939394,
+  "final_drain_after_layer39_last_card_ms": 1.3177015454545469,
+  "front5_envelope_ms": 2.2831809848484848,
   "reference_b64": {
     "b_per_dp": 64,
     "batch_total": 4096,
@@ -67,7 +67,7 @@
   },
   "official_plot_sha256": "844d41b60f75b214ba53ed579afbb06baf68ec30d4d8b2e14534ef0ec9049970",
   "digitized_reference_sha256": "f2a3d4ea01a318761cb5dd4b82ee548f9a1eab3af891c9d08d6b8357db586cca",
-  "summary_sha256": "310a450d0b3b59e406f7b776f3ba60c41ae79db2d77add493ce4266e6c0dde8b",
+  "summary_sha256": "36f93cf7ef1dc967c62e1601d0e4a21fa4d03197022dabb3acc334fad650448d",
   "interdie": {
     "interdie_topology": "direct_full_mesh",
     "interdie_wire_Bps": 10000000000000,

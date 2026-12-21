@@ -23,6 +23,20 @@ from .attention_reductions import (column_projection_layers, die_projection_grou
     die_projection_columns, uses_die_projection, output_projection_column_workers)
 from .attention_dataflow import distributed_qa_workers
 
+# Text-only checkpoint 08c8657, excluding matrices in specs(), experts and
+# the SSD table. Draft and target share embed/head but these are distinct.
+TEXT_PARAMETERS = {
+    'embed.weight': 129280*5120*2,
+    'markov_head.embed.weight': 129280*256*2,
+    'norm_weights': 2*440320+110080+44032+20480+10240+4096+1024,
+    'engram.qk_weights': 2*81920,
+    'ffn.gate_biases': 2*62976,
+    'attn.sink': 11008,
+    'confidence_head.proj.weight': 10752,
+    'mhc.base_scale': 2*(4128+516),
+}
+
+
 @lru_cache(maxsize=1024)
 def _uniform_stage_parts(flops, traffic, count):
     return tuple((split(flops,count,i),split(traffic,count,i)) for i in range(count))
@@ -202,10 +216,12 @@ class Workload:
 
     def specs(self):
         """Actual matrix storage shapes and fixed output-column owners."""
+        aligned = self.h.get('deepinfer_precision')
+        gate_type = 'bf16' if aligned else 'fp32'
         for layer in range(43):
             for name,k,n,dt,cores in [('q_a',5120,1280,'fp8',MAIN),('kv',5120,512,'fp8',GROUPS[0]),
                 ('wo_b',8192,5120,'fp8',MAIN),('mhc_attn',20480,24,'fp32',GROUPS[0]),
-                ('mhc_ffn',20480,24,'fp32',GROUPS[0]),('router',5120,128 if layer>=40 else 384,'fp32',GROUPS[0])]:
+                ('mhc_ffn',20480,24,'fp32',GROUPS[0]),('router',5120,128 if layer>=40 else 384,gate_type,GROUPS[0])]:
                 if name == 'q_a' and layer<40 and self.h.get('nohbm_qa_distributed'):
                     yield f'{layer}.q_a',k,n,dt,distributed_qa_workers()
                 elif name == 'wo_b' and layer in column_projection_layers(self.h):
@@ -225,20 +241,20 @@ class Workload:
                     yield f'{layer}.{name}',k,n,dt,cores
             for g in range(8):
                 yield f'{layer}.q_b.{g}',1280,4096,'fp8',GROUPS[g]
-                yield f'{layer}.wo_a.{g}',4096,1024,'bf16',GROUPS[g]
+                yield f'{layer}.wo_a.{g}',4096,1024,'fp8' if aligned else 'bf16',GROUPS[g]
             for name,k,n in [('gate',5120,2304),('up',5120,2304),('down',2304,5120)]:
                 yield f'{layer}.shared.{name}',k,n,'fp8',GROUPS[7]
             if layer in (2,8,14,20):
                 ratio=self.m['compress_ratios'][layer]
                 if compression_split_enabled(self.h,self.m,layer):
                     for part, lanes in enumerate(COMPRESSION_DIE_CORES):
-                        yield f'{layer}.compress_k{part}',1280,512,'fp32',lanes[:8]
-                        yield f'{layer}.compress_gate_k{part}',1280,512,'fp32',lanes[8:]
+                        yield f'{layer}.compress_k{part}',1280,512,gate_type,lanes[:8]
+                        yield f'{layer}.compress_gate_k{part}',1280,512,gate_type,lanes[8:]
                 else:
-                    yield f'{layer}.compress',5120,512,'fp32' if ratio==2 else 'bf16',GROUPS[0]
+                    yield f'{layer}.compress',5120,512,gate_type if ratio==2 else 'bf16',GROUPS[0]
                     if ratio==2:
                         gate_cores = GROUPS[0][8:] if self.h.get('kv_split_compression_gate') else GROUPS[0]
-                        yield f'{layer}.compress_gate',5120,512,'fp32',gate_cores
+                        yield f'{layer}.compress_gate',5120,512,gate_type,gate_cores
                 yield f'{layer}.index_k',512,128,'bf16',GROUPS[0]
             if layer in (2,8,14,20,24,28,32,36):
                 yield f'{layer}.index_q',1280,4096,'fp8',MAIN
@@ -302,7 +318,13 @@ class Workload:
         self.fixed_layouts = dict(self.weights)
         kv=356*(3*(126976//2)+126976+self.b*(3*((4096+8)//2)+4096+8))
         swa=self.b*43*136*528
-        dense=9846748608+1340866560+114247680+7932874632-3*128*18800640
+        if self.h.get('deepinfer_precision'):
+            # Physical shards include expanded runtime scales, column padding
+            # and page alignment. Account for unexecuted parameters separately.
+            dense = sum(align(shard['bytes']) for spec in self.weights.values()
+                        for shard in spec['shards']) + sum(TEXT_PARAMETERS.values())
+        else:
+            dense=9846748608+1340866560+114247680+7932874632-3*128*18800640
         routed_hbm=(40*7+3*3)*18800640
         # The fixed b=256 layout serves the HBM sweep. The optional no-HBM
         # placement sizes the same two regions for its actual token count.
@@ -341,16 +363,16 @@ class Workload:
         fused = None
         if (unit=='Vec' and name in ('expert.swiglu','shared.swiglu')
                 and self.h.get('ssm_vector_templates')):
-            # With the existing policy there are two FP32 operands per output.
-            # Partition by the actual byte count, not a possibly rounded FLOP share.
+            # The calibrated arithmetic stays unchanged. Both Gate and Up
+            # are stored as BF16 after the FP32 accumulators are cast.
+            pair = 4 if self.h.get('deepinfer_precision') else 8
             if per_core is None:
-                # Keep whole FP32 pairs on the same core, also on uneven splits.
-                assert traffic%8==0 and flops==18*(traffic//8)
-                elements=[split(traffic//8,len(cores),i) for i in range(len(cores))]
-                parts=[(18*m,8*m) for m in elements]
+                assert traffic%pair==0 and flops==18*(traffic//pair)
+                elements=[split(traffic//pair,len(cores),i) for i in range(len(cores))]
+                parts=[(18*m,pair*m) for m in elements]
             else:
-                assert all(n%8==0 for _,n in parts)
-                elements=[n//8 for _,n in parts]
+                assert all(n%pair==0 for _,n in parts)
+                elements=[n//pair for _,n in parts]
             fused=tuple(swiglu_workers(m) for m in elements)
             if outputs is None and output_bytes is None:
                 outputs=[2*m for m in elements]  # BF16, two bytes per output
@@ -500,6 +522,15 @@ class Workload:
 
     def tp(self,card,dep,nbytes,name):return self.collective(card,dep,nbytes,name,self.current_cores)
 
+    def pack_dense(self, card, name, deps, cores, elements):
+        # One E8M0 byte per 32 E4M3 elements. A source owns complete groups.
+        assert len(cores) == len(elements) and all(n % 32 == 0 for n in elements)
+        ops = self.h['routed_expert_fp8']['quant_ops_per_element']
+        return self.stage(card, name+'.mxfp8_pack', deps, 0, 0, cores=cores,
+                          per_core=[(n*ops, n*2) for n in elements],
+                          outputs=[n+n//32 for n in elements],
+                          storage_dtype='e4m3+e8m0', scale_block_elements=32)
+
     def gemm(self,card,name,key,m,deps,*,k=None,n=None,cores=None,storage=None,result_bytes=None):
         if key in self.weights:
             info=self.weights[key];k,n,storage=info['k'],info['n'],info['dtype'];shards=info['shards'];cores=tuple(x['core'] for x in shards)
@@ -511,6 +542,12 @@ class Workload:
             partition = expert_columns(n,len(cores),balanced=balanced)
             shards=[{'core':c,'bytes':sum(packed(k,pad,storage) for _,_,pad in tiles),'resident':True,'columns':tiles}
                     for c,tiles in zip(cores,partition)]
+        aligned = self.h.get('deepinfer_precision',False)
+        packed_input = aligned and storage == 'fp8'
+        if packed_input and name in ('engram.key_value','dspark.features','dspark.main_kv'):
+            # These producers deliver BF16 to each active column worker.
+            deps = [self.pack_dense(card,name,deps,cores,
+                                    [m*k if x['bytes'] else 0 for x in shards])]
         miss=sum(x['bytes'] for x in shards if not x['resident'])
         loaded=self.weight_refill(card,shards,deps,name+'.weight_refill',key) if miss else self.s.join(name+'.resident',deps)
         # Only the fixed layout is cacheable. Residency changes while a weight is
@@ -533,9 +570,13 @@ class Workload:
                 f=2*(mt*32)*local_padded_k*width
                 # Y = XW has no input C. The FP32 write and K reduction
                 # below have separate SRAM events and dependencies.
-                traffic=mt*(shard['bytes']+32*local_padded_k*2)
+                a_bytes = local_padded_k * (33 if packed_input else 64)
+                traffic=mt*(shard['bytes']+a_bytes)
                 parts.append((f,traffic));converted.append((mt*local_k*width*4,mt*(shard['bytes']+local_k*width*2)))
-                reductions.append((max(0,local_padded_k//128-1)*mt*32*width,mt*32*width*8))
+                # The draft Markov head adds its BF16 product to FP32 logits.
+                add_logits = aligned and key=='dspark.markov'
+                reductions.append((max(0,local_padded_k//128-1)*mt*32*width+add_logits*m*valid,
+                                   mt*32*width*8+add_logits*m*valid*4))
             plan = mt,kp,split_k,parts,converted,reductions,valid_rows
             if cacheable:
                 self.matrix_costs[cost_key] = plan
@@ -545,10 +586,21 @@ class Workload:
                 logical_dtype='fp4_packed+scale32',converted_dtype='bf16',scratch_max_bytes=2*128*64*2)
         compute_dtype=self.h['fp4_compute_dtype'] if storage=='fp4' else storage
         compute=self.stage(card,name,[loaded],0,0,unit='Cube',dtype=compute_dtype,cores=cores,per_core=parts,outputs=[count*4 for count in valid_rows],shape=[m,k,n],
+                activation_dtype='mxfp8' if packed_input else 'bf16',accumulator_dtype='fp32',
                 logical_FLOPs=2*m*k*n,padded_M=mt*32,padded_K=kp,tile=[32,128,64],weight_tensor=key,
                 output_columns_by_lane=[x['columns'] for x in shards],group_id=next((g for g,v in enumerate(GROUPS) if tuple(cores)==v),-1))
         if result_bytes is None:
-            result_bytes = 4 if split_k else 2
+            fp32_result = aligned and (key in ('lm_head','dspark.markov') or name=='moe.router')
+            result_bytes = 4 if split_k or fp32_result else 2
+        if aligned and name=='attention.wo_a':
+            # FP8 einsum epilogue. Quantize directly from the FP32 reduction
+            # without a BF16 spill. Each output tile owns whole scale groups.
+            assert all(count%32==0 for count in valid_rows)
+            ops = self.h['routed_expert_fp8']['quant_ops_per_element']
+            return self.stage(card,name+'.k_reduce_mxfp8_pack',[compute],0,0,cores=cores,
+                per_core=[(work+ops*count,traffic) for (work,traffic),count in zip(reductions,valid_rows)],
+                outputs=[count+count//32 for count in valid_rows],
+                storage_dtype='e4m3+e8m0',scale_block_elements=32,accumulator_dtype='fp32')
         return self.stage(card,name+'.k_reduce',[compute],0,0,cores=cores,per_core=reductions,outputs=[count*result_bytes for count in valid_rows],
                           reduction='FP32 partial sum across K128 tiles; no free allreduce')
 
@@ -619,7 +671,7 @@ class Workload:
                             and 'attention_buffer_bank' in self.s.context)
         distributed = ((self.h.get('moe_router_split_k') and layer<40 and name=='mHC.ffn_pre')
                        or (name=='mHC.attn_pre' and compression_split_enabled(self.h,self.m,layer)))
-        output = q*5120*2 if distributed else None
+        output = q*5120*2 if distributed or self.h.get('deepinfer_precision') else None
         carried = self.h.get('mhc_carried_mix') and distributed_norm
         if carried:
             first = self.s.context['query_tile']*32
@@ -748,9 +800,21 @@ class Workload:
             def mat(which,k,n,deps):
                 key=f'{layer}.shared.{which}' if shared else f'{layer}.slot{slot}.{which}'
                 return self.gemm(card,'shared.'+which if shared else 'expert.'+which,key,m,deps,k=k,n=n,cores=cores,storage='fp8' if shared else 'fp4')
+            packed_shared = shared and self.h.get('deepinfer_precision')
+            if packed_shared:
+                inp=self.pack_dense(card,'shared.input',[inp],cores,[m*5120]*len(cores))
             gate=mat('gate',5120,2304,[inp]);up=mat('up',5120,2304,[inp])
-            act=self.stage(card,'shared.swiglu' if shared else 'expert.swiglu',[gate,up],m*2304*18,m*2304*8,cores=cores)
-            act=self.collective(card,act,m*2304*2,'expert.local_intermediate',cores)
+            intermediate_bytes=m*2304*2
+            if packed_shared:
+                widths=[sum(v for _,v,_ in spans) for spans in columns(2304,len(cores))]
+                act=self.stage(card,'shared.swiglu',[gate,up],0,0,cores=cores,
+                               per_core=[(m*n*18,m*n*4) for n in widths])
+                act=self.pack_dense(card,'shared.swiglu',[act],cores,[m*n for n in widths])
+                intermediate_bytes=packed(m,2304,'fp8')
+            else:
+                act=self.stage(card,'shared.swiglu' if shared else 'expert.swiglu',[gate,up],
+                               m*2304*18,m*2304*8,cores=cores)
+            act=self.collective(card,act,intermediate_bytes,'expert.local_intermediate',cores)
             down=mat('down',2304,5120,[act])
             chain=self.expert_output(card,slot,m,down,output_row_offset=first);completed.append(chain)
             if tile_outputs is not None:tile_outputs.append(chain)

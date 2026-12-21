@@ -199,8 +199,9 @@
   "nohbm_kv_reuse_engram_sram": true,
   "nohbm_early_selected_kv": true,
   "nohbm_reused_kv_query_pipeline": true,
-  "nohbm_return_mxfp8": true,
-  "nohbm_return_mxfp8_shards": true,
+  "deepinfer_precision": true,
+  "nohbm_return_mxfp8": false,
+  "nohbm_return_mxfp8_shards": false,
   "nohbm_coalesced_output": true,
   "draft_weight_prefetch": true,
   "die_projection_layers": [

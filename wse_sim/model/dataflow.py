@@ -123,7 +123,8 @@ class DataflowMixin:
             if keep_fp8:
                 # The ordinary gate scratch is reclaimed after gate. Hold A
                 # through up in the input bank. Early banks have dedicated A.
-                src = 'packed_input_offset' if self.s.context.get('expert_early_tile') else 'bf16_input_offset'
+                use_packed = self.s.context.get('expert_early_tile') or self.s.context.get('layer_id',0)>=40
+                src = 'packed_input_offset' if use_packed else 'bf16_input_offset'
                 meta['packed_a_buffer_offset'] = meta[src]
             if input_ranges is None:
                 received = [self.s.direct_read(card,[(c,packed) for c in cores],deps,
@@ -301,7 +302,7 @@ class DataflowMixin:
                 heappush(pending,(max(source_ready[owner],endpoint),index+1,owner))
 
     def moe(self, inputs, q, draft):
-        if draft or not self.h.get('fp8_dispatch', False):
+        if not self.h.get('fp8_dispatch') or (draft and not self.h.get('deepinfer_precision')):
             return super().moe(inputs,q,draft)
         self.fp8_spools = {}
         self.fp8_spool_rows = q

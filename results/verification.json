@@ -46,6 +46,10 @@
     "expert_fp8_swiglu": true,
     "expert_fp8_multicast": true,
     "expert_fp8_scale_boundary": true,
+    "text_weights": true,
+    "wo_a_packed": true,
+    "expert_return_precision": true,
+    "gate_up_bf16": true,
     "expert_fp8_gate": true,
     "expert_fp8_up": true,
     "expert_fp8_down": true,
@@ -70,5 +74,5 @@
     },
     "semantics": "ready-to-complete dependency envelopes include queueing, not resource busy slices"
   },
-  "summary_sha256": "310a450d0b3b59e406f7b776f3ba60c41ae79db2d77add493ce4266e6c0dde8b"
+  "summary_sha256": "36f93cf7ef1dc967c62e1601d0e4a21fa4d03197022dabb3acc334fad650448d"
 }

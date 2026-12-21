@@ -538,9 +538,9 @@ class PanelGemmMixin:
                 raise ValueError('expert wave scheduling requires routed target panels')
             return super().expert(card,slot,count,deps,layer,shared,input_jobs,tile_outputs)
         if layer>=40:
-            # Draft receives owner-ordered BF16 rows. The two normal banks and
-            # decoded panels are leased only after all Attention banks drain.
-            assert self.fp8_spools is None and not self.expert_mx
+            # Draft rows remain owner-ordered regardless of their wire type.
+            assert (self.fp8_spools is not None)==bool(self.h.get('deepinfer_precision'))
+            assert not self.expert_mx
             assert sum(job['rows'] for job in input_jobs)==count
             self.panel_stats['draft_rows'] = self.panel_stats.get('draft_rows',0)+count
         waves = self._expert_panel_waves(card,slot,deps,layer,input_jobs,tile_outputs)
@@ -611,7 +611,8 @@ class PanelGemmMixin:
         meta = dict(expert_buffer_bank=bank,physical_slot=slot,
                     staging_output_offsets=offsets,output_columns_by_lane=columns_by_core)
         act = self.stage(card,'expert.swiglu',deps,0,0,cores=cores,
-                         per_core=[(rows*width*18,rows*width*8) for width in widths],
+                         per_core=[(rows*width*18,rows*width*(4 if self.h.get('deepinfer_precision') else 8))
+                                   for width in widths],
                          outputs=payloads,**meta)
         if self.routed_fp8:
             # Balanced lanes own 144 consecutive columns. Each even lane sends
@@ -864,8 +865,7 @@ class PanelGemmMixin:
                                      packed_input_offset=base+fields['gate_fp32']['offset'],
                                      bf16_input_offset=base+fields['input_bf16']['offset'])
                 if self.routed_fp8 and layer>=40:
-                    # Receive draft BF16 into the idle down scratch. Use
-                    # the input field for packed A until up completes.
+                    # Packed A uses the input field. Legacy BF16 uses down scratch first.
                     draft_fields,draft_stride = compact_panel_fields(self.pipeline_layout)
                     placement.update(expert_buffer_bank=bank,
                         packed_input_offset=bank*draft_stride+draft_fields['input_bf16']['offset'],

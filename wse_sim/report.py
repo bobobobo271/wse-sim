@@ -239,7 +239,7 @@ def report(run):
             if hardware.get('nohbm_wo_b_l2_die_k'):
                 layers.add(2)
             rows = sum(256 if layer<40 else 192 for layer in layers)
-            payload = 64*rows*4*2048*2
+            payload = 64*rows*4*(2112 if hardware.get('deepinfer_precision') else 4096)
             storage = result['no_hbm']['sram_backing']
             checks['die_projection_input'] = (storage['output_die_k_input_read_bytes']==payload
                 and storage['output_die_k_input_destination_write_bytes']==32*payload)
@@ -266,17 +266,34 @@ def report(run):
         activation = rows*2304*33//32
         boundary = (rows-draft)*8*16*2 if hardware.get('expert_balanced_columns') else 0
         quant = ledger['expert.swiglu_mxfp8_pack']
+        aligned = hardware.get('deepinfer_precision', False)
+        draft_wire = 5280 if aligned else 10240
         checks.update(
             expert_fp8_profile=hashlib.sha256((run/'fp4_fp8_probe.json').read_bytes()).hexdigest()==fp8['probe_sha256'],
             expert_fp8_input='expert.mxfp8_unpack' not in ledger
-                and traffic['expert_inbox_read_bytes']==(rows-draft)*5280+draft*10240,
-            expert_fp8_draft=ledger['expert.draft_mxfp8_pack']['logical_bytes']==draft*16*5120*2,
+                and traffic['expert_inbox_read_bytes']==(rows-draft)*5280+draft*draft_wire,
+            expert_fp8_draft=('expert.draft_mxfp8_pack' not in ledger if aligned else
+                              ledger['expert.draft_mxfp8_pack']['logical_bytes']==draft*16*5120*2),
             expert_fp8_swiglu=quant['FLOPs']==rows*2304*fp8['quant_ops_per_element']
                 and quant['logical_bytes']==rows*2304*2,
             expert_fp8_multicast=traffic['expert_activation_read_bytes']==activation
                 and traffic['expert_activation_destination_write_bytes']==activation*16,
             expert_fp8_scale_boundary=traffic.get('expert_boundary_read_bytes',0)==boundary
                 and traffic.get('expert_boundary_destination_write_bytes',0)==boundary)
+        if aligned:
+            from .model.workload import TEXT_PARAMETERS
+            peer = result['moe_peer_return']
+            total_rows = 64*(40*256+3*192)
+            checks.update(
+                text_weights=memory['non_matrix_parameters']==TEXT_PARAMETERS and
+                    memory['dense_backing']==memory['dense_listed_aligned_bytes']+sum(TEXT_PARAMETERS.values()),
+                wo_a_packed=ledger['attention.context.mxfp8_pack']['logical_bytes']==total_rows*8*4096*2
+                    and ledger['attention.wo_a.k_reduce_mxfp8_pack']['calls']==ledger['attention.wo_a']['calls'],
+                expert_return_precision=(0<peer.get('mxfp8_rows',0)<=peer['peer_rows']
+                    if hardware.get('nohbm_return_mxfp8') else
+                    not peer.get('mxfp8_rows',0) and peer['peer_payload_bytes']==peer['peer_rows']*10240),
+                gate_up_bf16=ledger['expert.swiglu']['logical_bytes']==rows*2304*4
+                    and ledger['shared.swiglu']['logical_bytes']==total_rows*2304*4)
         for op,width in (('gate',2304),('up',2304),('down',5120)):
             prefix = 'expert.'+op+'.'
             converted = ledger[prefix+'fp4_to_fp8']
@@ -395,7 +412,7 @@ def report(run):
                 if hardware.get('pe_model')=='ssm' else
                 f"专家矩阵乘采用配置的 FP8 峰值和 {hardware['cube_efficiency']:.0%} 的矩阵计算效率。")
         storage += f"""
-主干和草稿的路由专家使用分组缩放格式，每 32 个值共享一个缩放因子。向量单元将 4 位权重展开为 8 位，矩阵单元用两个 8 位输入做乘法，按 32 位浮点数累加并转回 BF16。Gate、Up、Down 三个投影都走这条路径。主干直接保留分发来的 FP8 输入，草稿在接收端量化。SwiGLU 门控激活后再量化一次，主干每两个相邻分片交换 16 列 BF16 值，以凑齐缩放分组。
+主干和草稿的路由专家使用分组缩放格式，每 32 个值共享一个缩放因子。向量单元将 4 位权重展开为 8 位，矩阵单元用两个 8 位输入做乘法，按 32 位浮点数累加并转回 BF16。Gate、Up、Down 三个投影都走这条路径。{'主干和草稿均在源端量化后分发 FP8。' if aligned else '主干分发 FP8，草稿在接收端量化。'}SwiGLU 门控激活后再量化一次，主干每两个相邻分片交换 16 列 BF16 值，以凑齐缩放分组。
 
 {cost}仿真沿用原有双缓冲和尾块累加方法。每个向量处理单元转换 {fp8['convert_elements']} 个权重计 {fp8['convert_cycles']} 个周期，每个激活值量化计 {fp8['quant_ops_per_element']} 次等效操作。这里对齐了运算精度和数据量，未验证模型的数值输出。
 """

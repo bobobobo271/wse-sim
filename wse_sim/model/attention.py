@@ -20,10 +20,10 @@ from wse_sim.engine.scheduler import TreeMessages, split
 
 
 @lru_cache(maxsize=4096)
-def _attention_messages(card, cores, rows, output):
+def _attention_messages(card, cores, rows, output, packed=False):
     """Only cache immutable endpoints and byte counts, never service times."""
     nodes = tuple(router(card,core) for core in cores)
-    exchange = output_exchange(rows,lanes=len(cores)) if output else projection_exchange(rows)
+    exchange = output_exchange(rows,width=4224 if packed else 4096,lanes=len(cores),element_bytes=1 if packed else 2) if output else projection_exchange(rows)
     return TreeMessages((nodes[src],nodes[dst],n) for src,dst,n in exchange)
 
 
@@ -145,7 +145,8 @@ class OptimizedWorkload(WeightCacheMixin, GemmPipelineMixin, BaseWorkload):
     def attention_row_multicast(self, card, cores, rows, bank, available):
         """Give each Wo_a column shard all output rows directly from their owners."""
         s = self.s
-        row_bytes = 4096*2
+        packed = self.h.get('deepinfer_precision',False)
+        row_bytes = 4224 if packed else 8192
         fields = self.attention_layout['fields']
         bank_base = bank*self.attention_layout['bank_stride_bytes']
         source = fields['head_output_fp32']
@@ -154,6 +155,9 @@ class OptimizedWorkload(WeightCacheMixin, GemmPipelineMixin, BaseWorkload):
         parts = row_partitions(rows,len(cores))
         local = {p['lane']:p['rows']*row_bytes for p in parts}
         assert max(local.values()) <= source['bytes']
+        if packed:
+            available = self.pack_dense(card,'attention.context',[available],
+                tuple(cores[p['lane']] for p in parts),[p['rows']*4096 for p in parts])
         data_ready = {lane:s.memory(card,size,[available],'attention.row_multicast_source_read',
                                    hbm=False,core=cores[lane],staging_offset_bytes=bank_base+source['offset'])
                       for lane,size in local.items()}
@@ -165,7 +169,7 @@ class OptimizedWorkload(WeightCacheMixin, GemmPipelineMixin, BaseWorkload):
                                                'attention.row_multicast')
                 for lane in issue])
         else:
-            moved = s.tree(_attention_messages(card,tuple(cores),rows,True),
+            moved = s.tree(_attention_messages(card,tuple(cores),rows,True,packed),
                            data_ready.values(),'attention.row_multicast',broadcast=True,
                            collective=True,distinct_sources=True)
         field_base = bank_base+target['offset']
@@ -223,6 +227,19 @@ class OptimizedWorkload(WeightCacheMixin, GemmPipelineMixin, BaseWorkload):
             packed_prefix_staging=prefetch,mx_prefix=prefetch and ratio==2 and self.h.get('index_mx_prefix',False),
             implicit_positions=bool(self.h.get('index_implicit_positions')) and positions==len(MAIN)*INDEX_TOP_K,
             mx_tail=bool(self.h.get('nohbm_index_mx_tail')) and ratio==2)
+
+    def index_fp4_query(self,card,layer,rows,query):
+        # BF16 scanners consume the widened FP4 values, not the unrounded
+        # BF16 projection. As in distribute_mx_query, charge RoPE on half.
+        shards = self.weights[f'{layer}.index_q']['shards']
+        active = [x for x in shards if x['columns']]
+        counts = [rows*sum(n for _,n,_ in x['columns']) for x in active]
+        rotated = [rows*sum(n for off,n,_ in x['columns'] if off%128==64) for x in active]
+        return self.stage(card,'index.query_rope_fp4_to_bf16',[query],0,0,
+            cores=tuple(x['core'] for x in active),
+            per_core=[(n*14+r*3,n*2+r*2) for n,r in zip(counts,rotated)],
+            outputs=[n*2 for n in counts],logical_dtype='mxfp4',
+            converted_dtype='bf16',quant_block=32,scale_dtype='e8m0')
 
     def decode_private_index_keys(self, card, positions, loaded):
         if self.h.get('nohbm_index_mx_tail'):
@@ -411,12 +428,19 @@ class OptimizedWorkload(WeightCacheMixin, GemmPipelineMixin, BaseWorkload):
                 s.context['decode_input_wave'] = True
             pre=self.mhc(card,acquired,rows,'mHC.attn_pre')
             s.context.pop('decode_input_wave',None)
-            qa=self.gemm(card,'attention.q_a',f'{layer}.q_a',rows,[pre])
+            aligned = self.h.get('deepinfer_precision')
+            # The normalized input is common to Q-A and SWA KV. Pack once.
+            qkv = self.pack_dense(card,'attention.qkv_input',[pre],MAIN[::4],
+                                  [rows*160]*32) if aligned else pre
+            qa=self.gemm(card,'attention.q_a',f'{layer}.q_a',rows,[qkv])
             if self.h.get('nohbm_qa_multicast') and not draft:
                 qa = multicast_qa(self,card,layer,rows,qa)
             else:
                 qa = self.collective(card,qa,rows*1280*2,'attention.q_a_allgather',MAIN)
-            kv=self.gemm(card,'attention.kv',f'{layer}.kv',rows,[pre])
+            if aligned:
+                # Each consumer already owns the complete gathered BF16 row.
+                qa=self.pack_dense(card,'attention.q_b_input',[qa],MAIN,[rows*1280]*len(MAIN))
+            kv=self.gemm(card,'attention.kv',f'{layer}.kv',rows,[qkv])
             kv=self.stage(card,'attention.kv_norm_rope_quant',[kv],rows*512*14,rows*512*8,cores=GROUPS[0])
             def project_query(g,cores):
                 query=self.gemm(card,'attention.q_b',f'{layer}.q_b.{g}',rows,[qa])
@@ -452,7 +476,7 @@ class OptimizedWorkload(WeightCacheMixin, GemmPipelineMixin, BaseWorkload):
                                     cores=GROUPS[0][:8])
                 else:
                     split_gate=ratio==2 and self.h.get('kv_split_compression_gate',False)
-                    result_bytes=4 if split_gate else None
+                    result_bytes=4 if split_gate or (aligned and ratio==2) else None
                     comp=self.gemm(card,'kv.compression',f'{layer}.compress',rows,[pre],result_bytes=result_bytes)
                     if ratio==2:
                         gate=self.gemm(card,'kv.compression_gate',f'{layer}.compress_gate',rows,[pre],
@@ -468,6 +492,8 @@ class OptimizedWorkload(WeightCacheMixin, GemmPipelineMixin, BaseWorkload):
                 assert rows==32
                 query=self.gemm(card,'index.query_projection',f'{layer}.index_q',rows,[qa,kv])
                 weights=self.gemm(card,'index.weight_projection',f'{layer}.index_weight',rows,[pre])
+                if aligned:
+                    query = self.index_fp4_query(card, layer, rows, query)
                 local = candidate_scores(self,card,layer,query,weights,first,prefetched)
                 roots=tuple(GROUPS[i%8][i//8] for i in range(rows))
                 self.state[card,'index',first] = hierarchical_index_merge(
@@ -493,6 +519,8 @@ class OptimizedWorkload(WeightCacheMixin, GemmPipelineMixin, BaseWorkload):
                              [qa] if query_overlap else [qa,kv])
                 iw=self.gemm(card,'index.weight_projection',f'{layer}.index_weight',rows,[pre])
                 tiled_score = bool(self.h.get('index_score_keys')) and two_index_banks and ratio==2
+                if aligned and not mx_prefix:
+                    iq = self.index_fp4_query(card, layer, rows, iq)
                 query = iq
                 early_score = None
                 score_spans = ()
@@ -829,9 +857,13 @@ class OptimizedWorkload(WeightCacheMixin, GemmPipelineMixin, BaseWorkload):
                 if self.h.get('attention_row_multicast'):
                     av=self.attention_row_multicast(card,cores,rows,bank,av)
                 else:
-                    gathered=s.tree([(router(card,cores[p['lane']]),router(card,cores[0]),p['rows']*4096*2) for p in parts],
+                    if aligned:
+                        av = self.pack_dense(card,'attention.context',[av],
+                            tuple(cores[p['lane']] for p in parts),[p['rows']*4096 for p in parts])
+                    stride = 4224 if aligned else 8192
+                    gathered=s.tree([(router(card,cores[p['lane']]),router(card,cores[0]),p['rows']*stride) for p in parts],
                                     [av],'attention.row_output_gather',collective=True)
-                    av=s.tree([(router(card,cores[0]),router(card,c),rows*4096*2) for c in cores],
+                    av=s.tree([(router(card,cores[0]),router(card,c),rows*stride) for c in cores],
                               [gathered],'attention.row_output_broadcast',broadcast=True,collective=True)
                 group_outputs.append(self.gemm(card,'attention.wo_a',f'{layer}.wo_a.{g}',rows,[av]))
             if overlap:
@@ -842,7 +874,7 @@ class OptimizedWorkload(WeightCacheMixin, GemmPipelineMixin, BaseWorkload):
                 out=sharded_output_projection(self,card,layer,rows,group_outputs)
             else:
                 out=s.join('attention.eight_output_groups',group_outputs)
-                out=self.collective(card,out,rows*8192*2,'attention.output_groups_allgather',MAIN)
+                out=self.collective(card,out,rows*(8448 if aligned else 16384),'attention.output_groups_allgather',MAIN)
                 out=self.gemm(card,'attention.wo_b',f'{layer}.wo_b',rows,[out])
                 out=self.collective(card,out,rows*5120*2,'attention.hidden_allgather',MAIN)
             chain=self.stage(card,'mHC.attn_post',[out],rows*5120*40,rows*5120*8,cores=MAIN)
